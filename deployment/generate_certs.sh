@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# =============================================================================
+# MyAutoContain — Local Root CA + SPIFFE-SAN mTLS Certificate Generator
+# =============================================================================
+# Generates into deployment/certs/ (gitignored):
+#   - ca.key / ca.crt             : Local Vela Fulfillment Root CA
+#   - <service>.key / <service>.crt : Leaf mTLS certs with SPIFFE URI SAN
+#                                     (URI:spiffe://vela.internal/...)
+#   - jwt_es256.key / jwt_es256.pub : P-256 ECDSA keypair for ES256 JWT-SVIDs
+#                                     and RFC 8417 CAEP SET signing
+#
+# Usage:
+#   ./deployment/generate_certs.sh          # generate if missing
+#   ./deployment/generate_certs.sh --force  # regenerate all certs
+# =============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CERT_DIR="${SCRIPT_DIR}/certs"
+FORCE="${1:-}"
+
+if ! command -v openssl >/dev/null 2>&1; then
+    echo "ERROR: openssl CLI is required but not found in PATH." >&2
+    exit 1
+fi
+
+if [[ "${FORCE}" == "--force" ]]; then
+    rm -rf "${CERT_DIR}"
+fi
+
+mkdir -p "${CERT_DIR}"
+
+# 1. Local Root CA
+if [[ ! -f "${CERT_DIR}/ca.crt" || ! -f "${CERT_DIR}/ca.key" ]]; then
+    echo "[certs] Generating local Vela Fulfillment Root CA..."
+    openssl ecparam -name prime256v1 -genkey -noout -out "${CERT_DIR}/ca.key"
+    openssl req -x509 -new -nodes \
+        -key "${CERT_DIR}/ca.key" \
+        -sha256 -days 365 \
+        -subj "/CN=Vela Fulfillment Local Root CA/O=Vela Fulfillment" \
+        -out "${CERT_DIR}/ca.crt"
+fi
+
+# 2. ES256 keypair for JWT-SVIDs and CAEP SETs
+if [[ ! -f "${CERT_DIR}/jwt_es256.key" || ! -f "${CERT_DIR}/jwt_es256.pub" ]]; then
+    echo "[certs] Generating ES256 (P-256) JWT-SVID / CAEP signing keypair..."
+    openssl ecparam -name prime256v1 -genkey -noout -out "${CERT_DIR}/jwt_es256.key"
+    openssl ec -in "${CERT_DIR}/jwt_es256.key" -pubout -out "${CERT_DIR}/jwt_es256.pub" 2>/dev/null
+fi
+
+# 3. Helper to mint a leaf mTLS certificate with SPIFFE URI SAN + DNS SANs
+issue_leaf_cert() {
+    local name="$1"
+    local spiffe_uri="$2"
+    local dns_sans="$3"
+
+    if [[ -f "${CERT_DIR}/${name}.crt" && -f "${CERT_DIR}/${name}.key" ]]; then
+        return 0
+    fi
+
+    echo "[certs] Issuing mTLS leaf cert for ${name} (${spiffe_uri})..."
+    local ext_file="${CERT_DIR}/${name}.ext"
+    cat > "${ext_file}" <<EOF
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth,clientAuth
+subjectAltName=${dns_sans},URI:${spiffe_uri}
+EOF
+
+    openssl ecparam -name prime256v1 -genkey -noout -out "${CERT_DIR}/${name}.key"
+    openssl req -new \
+        -key "${CERT_DIR}/${name}.key" \
+        -subj "/CN=${name}/O=Vela Fulfillment" \
+        -out "${CERT_DIR}/${name}.csr"
+
+    openssl x509 -req \
+        -in "${CERT_DIR}/${name}.csr" \
+        -CA "${CERT_DIR}/ca.crt" \
+        -CAkey "${CERT_DIR}/ca.key" \
+        -CAcreateserial \
+        -out "${CERT_DIR}/${name}.crt" \
+        -days 90 \
+        -sha256 \
+        -extfile "${ext_file}" 2>/dev/null
+
+    rm -f "${CERT_DIR}/${name}.csr" "${ext_file}"
+}
+
+# Control plane, PEPs, token issuer, and internal backends
+issue_leaf_cert "control-plane" "spiffe://vela.internal/ns/prod/sa/control-plane" "DNS:control-plane,DNS:localhost,IP:127.0.0.1"
+issue_leaf_cert "pep-1"         "spiffe://vela.internal/ns/prod/sa/pep-gateway"   "DNS:pep-1,DNS:pep-gateway,DNS:localhost,IP:127.0.0.1"
+issue_leaf_cert "pep-2"         "spiffe://vela.internal/ns/prod/sa/pep-gateway"   "DNS:pep-2,DNS:pep-gateway,DNS:localhost,IP:127.0.0.1"
+issue_leaf_cert "token-issuer"  "spiffe://vela.internal/ns/prod/sa/token-issuer"  "DNS:token-issuer,DNS:localhost,IP:127.0.0.1"
+issue_leaf_cert "svc-orders"    "spiffe://vela.internal/ns/prod/sa/svc-orders"    "DNS:svc-orders,DNS:localhost,IP:127.0.0.1"
+issue_leaf_cert "svc-billing"   "spiffe://vela.internal/ns/prod/sa/svc-billing"   "DNS:svc-billing,DNS:localhost,IP:127.0.0.1"
+issue_leaf_cert "vault"         "spiffe://vela.internal/ns/prod/sa/vault"         "DNS:vault,DNS:localhost,IP:127.0.0.1"
+issue_leaf_cert "decoy-vault"   "spiffe://vela.internal/ns/decoy/sa/decoy-vault"  "DNS:decoy-vault,DNS:localhost,IP:127.0.0.1"
+issue_leaf_cert "staging-worker" "spiffe://vela.internal/ns/staging/sa/staging-worker" "DNS:staging-worker,DNS:localhost,IP:127.0.0.1"
+
+chmod 600 "${CERT_DIR}"/*.key
+chmod 644 "${CERT_DIR}"/*.crt "${CERT_DIR}/jwt_es256.pub"
+
+echo "[certs] Done. Certificates written to ${CERT_DIR} (gitignored)."

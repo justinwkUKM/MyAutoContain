@@ -1,0 +1,6 @@
+# Core/Live DB & cryptographic dependencies (Lessons 1-8, 9A-9C, 10-13)
+# Note: scripts/generate_telemetry.py, scripts/adaptive_harness.py,
+# scripts/decoy_vault.py, and scripts/check_links.py are 100% Python 3.12+ stdlib-only.
+psycopg[binary]>=3.2,<4.0
+cryptography>=43.0,<46.0
+pytest>=8.0,<10.0

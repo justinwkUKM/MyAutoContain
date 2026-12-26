@@ -1,0 +1,26 @@
+# Local credentials and TLS artifacts
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.srl
+deployment/certs/
+deployment/*.json
+deployment/gcp/*.tfvars
+deployment/gcp/.terraform/
+deployment/gcp/*.tfstate*
+
+# Python environment and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated lab data and learner notes
+generated/
+practice/
+
+# macOS
+.DS_Store

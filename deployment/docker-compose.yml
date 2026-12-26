@@ -1,0 +1,299 @@
+# =============================================================================
+# MyAutoContain — Lesson 9A Local Enterprise-Pattern HA Mesh
+# =============================================================================
+# Core 9A stack (<420 MB total RAM limit, <10s boot):
+#   - postgres (postgres:17-alpine, 7 tables + 3 least-privilege roles)
+#   - control-plane (PE/PA, engine_writer, startup expiry sweep, NOTIFY caep_revocations)
+#   - pep-1 & pep-2 (2 HA PEP replicas, pep_reader, LISTEN caep_revocations, mTLS)
+#   - token-issuer (ES256 JWT-SVID + RFC 8693 exchange with root_jti guard)
+#   - svc-orders, svc-billing (critical_tier=true), vault (internal-only + mTLS)
+#
+# Optional profiles:
+#   - --profile decoy : adds isolated single-instance decoy-vault (zero DB access)
+#   - --profile spire : adds optional SPIRE server/agent bonus stack
+#
+# Prerequisites:
+#   ./deployment/generate_certs.sh
+#   docker compose -f deployment/docker-compose.yml up -d --build
+# =============================================================================
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: vela-postgres
+    environment:
+      POSTGRES_DB: myautocontain
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-postgres_local_dev}
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    networks:
+      - vela-internal
+      - vela-edge
+    mem_limit: 96m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d myautocontain"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  control-plane:
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    container_name: vela-control-plane
+    command: ["python3", "control_plane.py"]
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgresql://engine_writer:engine_writer_local_dev@postgres:5432/myautocontain
+      JWT_PRIVATE_KEY_PATH: /certs/jwt_es256.key
+      TLS_CERT: /certs/control-plane.crt
+      TLS_KEY: /certs/control-plane.key
+      TLS_CA: /certs/ca.crt
+      CONTAIN_KILL_SWITCH: ${CONTAIN_KILL_SWITCH:-0}
+      DECOY_MASTER_KEY: ${DECOY_MASTER_KEY:-vela-local-decoy-master-key}
+      DECOY_CANARY_KEY: ${DECOY_CANARY_KEY:-vela-local-decoy-canary-key}
+    volumes:
+      - ./certs:/certs:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - vela-edge
+      - vela-internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import ssl, urllib.request; ctx=ssl._create_unverified_context(); urllib.request.urlopen('https://127.0.0.1:8080/readyz', context=ctx, timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+  pep-1:
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    container_name: vela-pep-1
+    command: ["python3", "pep_gateway.py"]
+    environment:
+      REPLICA_ID: pep-1
+      PORT: "8080"
+      DATABASE_URL: postgresql://pep_reader:pep_reader_local_dev@postgres:5432/myautocontain
+      CAEP_MODE: ${CAEP_MODE:-listen}
+      CAEP_POLL_TTL_SECONDS: ${CAEP_POLL_TTL_SECONDS:-2.0}
+      JWT_PUBLIC_KEY_PATH: /certs/jwt_es256.pub
+      TLS_CERT: /certs/pep-1.crt
+      TLS_KEY: /certs/pep-1.key
+      TLS_CA: /certs/ca.crt
+      UPSTREAM_SVC_ORDERS: https://svc-orders:8080
+      UPSTREAM_SVC_BILLING: https://svc-billing:8080
+      UPSTREAM_VAULT: https://vault:8080
+      UPSTREAM_DECOY_VAULT: https://decoy-vault:8080
+      CONTAIN_KILL_SWITCH: ${CONTAIN_KILL_SWITCH:-0}
+      DECOY_CANARY_KEY: ${DECOY_CANARY_KEY:-vela-local-decoy-canary-key}
+    volumes:
+      - ./certs:/certs:ro
+    ports:
+      - "127.0.0.1:8081:8080"
+    networks:
+      - vela-edge
+      - vela-internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      svc-orders:
+        condition: service_started
+      svc-billing:
+        condition: service_started
+      vault:
+        condition: service_started
+    mem_limit: 48m
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import ssl, urllib.request; ctx=ssl._create_unverified_context(); urllib.request.urlopen('https://127.0.0.1:8080/readyz', context=ctx, timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+  pep-2:
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    container_name: vela-pep-2
+    command: ["python3", "pep_gateway.py"]
+    environment:
+      REPLICA_ID: pep-2
+      PORT: "8080"
+      DATABASE_URL: postgresql://pep_reader:pep_reader_local_dev@postgres:5432/myautocontain
+      CAEP_MODE: ${CAEP_MODE:-listen}
+      CAEP_POLL_TTL_SECONDS: ${CAEP_POLL_TTL_SECONDS:-2.0}
+      JWT_PUBLIC_KEY_PATH: /certs/jwt_es256.pub
+      TLS_CERT: /certs/pep-2.crt
+      TLS_KEY: /certs/pep-2.key
+      TLS_CA: /certs/ca.crt
+      UPSTREAM_SVC_ORDERS: https://svc-orders:8080
+      UPSTREAM_SVC_BILLING: https://svc-billing:8080
+      UPSTREAM_VAULT: https://vault:8080
+      UPSTREAM_DECOY_VAULT: https://decoy-vault:8080
+      CONTAIN_KILL_SWITCH: ${CONTAIN_KILL_SWITCH:-0}
+      DECOY_CANARY_KEY: ${DECOY_CANARY_KEY:-vela-local-decoy-canary-key}
+    volumes:
+      - ./certs:/certs:ro
+    ports:
+      - "127.0.0.1:8082:8080"
+    networks:
+      - vela-edge
+      - vela-internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      svc-orders:
+        condition: service_started
+      svc-billing:
+        condition: service_started
+      vault:
+        condition: service_started
+    mem_limit: 48m
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import ssl, urllib.request; ctx=ssl._create_unverified_context(); urllib.request.urlopen('https://127.0.0.1:8080/readyz', context=ctx, timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+  token-issuer:
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    container_name: vela-token-issuer
+    command: ["python3", "token_issuer.py"]
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgresql://engine_writer:engine_writer_local_dev@postgres:5432/myautocontain
+      JWT_PRIVATE_KEY_PATH: /certs/jwt_es256.key
+      JWT_PUBLIC_KEY_PATH: /certs/jwt_es256.pub
+      TLS_CERT: /certs/token-issuer.crt
+      TLS_KEY: /certs/token-issuer.key
+      TLS_CA: /certs/ca.crt
+    volumes:
+      - ./certs:/certs:ro
+    ports:
+      - "127.0.0.1:8083:8080"
+    networks:
+      - vela-edge
+      - vela-internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 48m
+
+  # Internal-only backends: NO published host ports, internal: true network + mTLS required
+  svc-orders:
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    container_name: vela-svc-orders
+    command: ["python3", "backends.py"]
+    environment:
+      SERVICE_NAME: svc-orders
+      CRITICAL_TIER: "false"
+      PORT: "8080"
+      TLS_CERT: /certs/svc-orders.crt
+      TLS_KEY: /certs/svc-orders.key
+      TLS_CA: /certs/ca.crt
+      REQUIRE_MTLS: "true"
+    volumes:
+      - ./certs:/certs:ro
+    networks:
+      - vela-internal
+    mem_limit: 32m
+
+  svc-billing:
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    container_name: vela-svc-billing
+    command: ["python3", "backends.py"]
+    environment:
+      SERVICE_NAME: svc-billing
+      CRITICAL_TIER: "true"
+      PORT: "8080"
+      TLS_CERT: /certs/svc-billing.crt
+      TLS_KEY: /certs/svc-billing.key
+      TLS_CA: /certs/ca.crt
+      REQUIRE_MTLS: "true"
+    volumes:
+      - ./certs:/certs:ro
+    networks:
+      - vela-internal
+    mem_limit: 32m
+
+  vault:
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    container_name: vela-vault
+    command: ["python3", "backends.py"]
+    environment:
+      SERVICE_NAME: vault
+      CRITICAL_TIER: "true"
+      PORT: "8080"
+      TLS_CERT: /certs/vault.crt
+      TLS_KEY: /certs/vault.key
+      TLS_CA: /certs/ca.crt
+      REQUIRE_MTLS: "true"
+    volumes:
+      - ./certs:/certs:ro
+    networks:
+      - vela-internal
+    mem_limit: 32m
+
+  # Optional Decoy Vault profile (--profile decoy): ZERO DB access, single instance
+  decoy-vault:
+    profiles: ["decoy"]
+    build:
+      context: ./services
+      dockerfile: Dockerfile
+    container_name: vela-decoy-vault
+    command: ["python3", "backends.py"]
+    environment:
+      SERVICE_NAME: decoy-vault
+      CRITICAL_TIER: "false"
+      PORT: "8080"
+      TLS_CERT: /certs/decoy-vault.crt
+      TLS_KEY: /certs/decoy-vault.key
+      TLS_CA: /certs/ca.crt
+      REQUIRE_MTLS: "true"
+    volumes:
+      - ./certs:/certs:ro
+    networks:
+      - vela-internal
+    mem_limit: 48m
+
+  # Optional SPIRE bonus profile (--profile spire): outside core 9A pass criteria
+  spire-server:
+    profiles: ["spire"]
+    image: ghcr.io/spiffe/spire-server:1.10.3
+    container_name: vela-spire-server
+    command: ["-expandEnv"]
+    networks:
+      - vela-internal
+    mem_limit: 64m
+
+  spire-agent:
+    profiles: ["spire"]
+    image: ghcr.io/spiffe/spire-agent:1.10.3
+    container_name: vela-spire-agent
+    depends_on:
+      - spire-server
+    networks:
+      - vela-internal
+    mem_limit: 48m
+
+networks:
+  vela-edge:
+    driver: bridge
+  vela-internal:
+    driver: bridge
+    internal: true

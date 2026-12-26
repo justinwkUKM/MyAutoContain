@@ -1,0 +1,76 @@
+name: MyAutoContain CI
+
+on:
+  push:
+    branches: [main, solutions]
+  pull_request:
+    branches: [main, solutions]
+
+jobs:
+  fast-ci:
+    name: Fast Pure-Python CI (<15s)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test runner
+        run: python3 -m pip install --upgrade pip pytest
+
+      - name: Generate deterministic telemetry (seed=42)
+        run: python3 scripts/generate_telemetry.py --seed 42 --out-dir generated
+
+      - name: Run 5-config adaptive benchmark (<5s)
+        run: python3 scripts/adaptive_harness.py --seed 42 --out generated/benchmark/scorecard.json
+
+      - name: Run pure-Python test suite
+        run: python3 -m pytest -v
+
+      - name: Verify relative Markdown links
+        run: python3 scripts/check_links.py
+
+  compose-ci:
+    name: Isolated Lesson 9A Compose CI
+    runs-on: ubuntu-latest
+    needs: fast-ci
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Syntax-check service Python files and shell scripts
+        run: |
+          python3 -m py_compile deployment/services/*.py
+          bash -n deployment/generate_certs.sh deployment/gcp/*.sh
+
+      - name: Generate local mTLS certificates
+        run: bash deployment/generate_certs.sh
+
+      - name: Validate Docker Compose configuration
+        run: docker compose -f deployment/docker-compose.yml config -q
+
+      - name: Boot Lesson 9A HA mesh
+        run: docker compose -f deployment/docker-compose.yml up -d --build
+
+      - name: Wait for health checks and verify DB role immutability
+        run: |
+          for i in $(seq 1 30); do
+            if docker compose -f deployment/docker-compose.yml exec -T postgres pg_isready -U postgres >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          docker compose -f deployment/docker-compose.yml exec -T postgres \
+            psql -U pep_reader -d myautocontain -c "INSERT INTO audit_log(actor,event_type,subject_id,payload,prev_hash,entry_hash) VALUES ('x','y','z','{}','0','1');" \
+            && { echo "ERROR: pep_reader was allowed to INSERT directly into audit_log"; exit 1; } \
+            || echo "OK: direct INSERT on audit_log denied for pep_reader"
+
+      - name: Tear down Lesson 9A mesh
+        if: always()
+        run: docker compose -f deployment/docker-compose.yml down -v --remove-orphans
