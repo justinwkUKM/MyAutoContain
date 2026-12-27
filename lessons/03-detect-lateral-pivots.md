@@ -52,7 +52,8 @@ with open("generated/access_events.jsonl") as f:
         by_root[ev["root_jti"]].append(ev)
 
 print("Top root_jti lineages by novel edges or high-privilege scope velocity:")
-for root_jti, evs in sorted(by_root.items(), key=lambda kv: (-sum(1 for e in kv[1] if e["novel_edge"]), -len(kv[1])))[:8]:
+core = [(k,v) for k,v in by_root.items() if v[0]["identity_id"].split("/")[-1] in {"staging-worker","agent-refund-bot","svc-billing","svc-orders"}]
+for root_jti, evs in sorted(core, key=lambda kv: (-sum(1 for e in kv[1] if e["novel_edge"]), -len(kv[1])))[:8]:
     ident = evs[0]["identity_id"]
     max_depth = max(depth_by_jti.get(e["jti"], 1) for e in evs)
     novel = sum(1 for e in evs if e["novel_edge"])
@@ -96,7 +97,11 @@ with open("generated/identities.jsonl") as f:
 with open("generated/deployments.jsonl") as f:
     deployments = [json.loads(line) for line in f]
 
-scheduled_services = {d.get("service") or d.get("identity_id", "").split("/")[-1] for d in deployments}
+def scheduled(ev):
+    return any(d["service"]==ev["identity_id"].split("/")[-1]
+               and d["started_at"]<=ev["ts"]<=d["ended_at"]
+               and ev["target_service"]+":"+ev["target_resource"] in d["expected_targets"]
+               for d in deployments)
 
 by_root = defaultdict(list)
 with open("generated/access_events.jsonl") as f:
@@ -112,7 +117,7 @@ for root_jti, evs in sorted(by_root.items()):
     service_name = ident_id.split("/")[-1]
     max_depth = max(lineages.get(e["jti"], {}).get("depth", 1) for e in evs)
     novel_events = [e for e in evs if e["novel_edge"]]
-    sens_events = [e for e in evs if e["required_scope"] in SENSITIVE_SCOPES and "rotate" not in e["target_resource"]]
+    sens_events = [e for e in evs if e["required_scope"] in SENSITIVE_SCOPES and not scheduled(e)]
 
     reasons = []
     if len(novel_events) >= 1 and max_depth >= 2:
@@ -180,7 +185,7 @@ Inspect `practice/lesson-03/detector-report.json` and verify that:
 <details>
 <summary>Second-pass build spec (architecture note)</summary>
 
-In Lesson 9A, this detector runs inside `control-plane` as the NIST SP 800-207 **Policy Engine (PE)**. Every detection outputs a structured `reason_evidence` JSONB object (`root_jti`, `max_depth`, `novel_edge_count`, `sensitive_call_count`, `sample_event_ids`) that is stored directly on `containment_actions` so reviewers and automated replay gates can audit *why* an action was proposed.
+This detector runs offline. An operator can attach the findings as `reason_evidence` when proposing a containment action in Lesson 9A.
 
 </details>
 

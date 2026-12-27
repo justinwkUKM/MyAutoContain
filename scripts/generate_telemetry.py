@@ -63,7 +63,7 @@ def _build_identities() -> list[dict[str, Any]]:
             "workload_type": "microservice",
             "blast_zone": "zone:billing",
             "critical_tier": True,
-            "allowed_scopes": ["billing:read", "billing:write", "vault:rotate"],
+            "allowed_scopes": ["orders:read", "billing:read", "billing:write", "vault:rotate"],
             "baseline_targets": [
                 "svc-orders:/orders/status",
                 "vault:/vault/rotate/billing-signing-key",
@@ -254,7 +254,7 @@ def generate_dataset(seed: int) -> dict[str, list[dict[str, Any]]]:
     refund_id = "spiffe://vela.internal/ns/prod/sa/agent-refund-bot"
 
     orders_jti = add_lineage(orders_id, t0, ["orders:read", "orders:write", "billing:charge"])
-    billing_jti = add_lineage(billing_id, t0, ["billing:read", "billing:write", "vault:rotate"])
+    billing_jti = add_lineage(billing_id, t0, ["orders:read", "billing:read", "billing:write", "vault:rotate"])
     staging_norm_jti = add_lineage(staging_id, t0, ["orders:read"])
 
     deployments.append(
@@ -332,7 +332,7 @@ def generate_dataset(seed: int) -> dict[str, list[dict[str, Any]]]:
     # ------------------------------------------------------------------
     t2 = BASE_TIME + timedelta(minutes=15)
     billing_storm_jti = add_lineage(
-        billing_id, t2, ["billing:read", "billing:write", "vault:rotate"]
+        billing_id, t2, ["orders:read", "billing:read", "billing:write", "vault:rotate"]
     )
     deployments.append(
         {
@@ -360,7 +360,7 @@ def generate_dataset(seed: int) -> dict[str, list[dict[str, Any]]]:
             target_service="svc-orders",
             target_resource="/orders/status",
             action="GET",
-            required_scope="billing:read",
+            required_scope="orders:read",
             decision="allow",
             novel_edge=False,
             status_code=502 if is_err else 200,

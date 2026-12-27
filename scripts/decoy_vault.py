@@ -132,7 +132,8 @@ class CanaryRegistry:
     ) -> tuple[str, CanaryRecord]:
         """Deterministically derive a format-identical canary token and store only its HMAC hash."""
         ts = time.monotonic() if now is None else now
-        material = f"{root_jti}||{incident_id}||{resource_path}".encode("utf-8")
+        # The controller registers the digest before the first decoy path is known.
+        material = f"{root_jti}||{incident_id}".encode("utf-8")
         digest = hmac.new(self._canary_key, material, hashlib.sha256).digest()
         b64 = base64.urlsafe_b64encode(digest[:24]).decode("ascii").rstrip("=")
         token = f"vela_sk_live_{b64}"
@@ -149,6 +150,10 @@ class CanaryRegistry:
             minted_at=ts,
             expires_at=ts + ttl_seconds,
         )
+        if len(self._records_by_hash) >= MAX_LINEAGES * 4:
+            self._records_by_hash = {k:r for k,r in self._records_by_hash.items() if r.expires_at>ts}
+            if len(self._records_by_hash) >= MAX_LINEAGES * 4:
+                self._records_by_hash.pop(next(iter(self._records_by_hash)))
         self._records_by_hash[canary_hmac_hash] = record
         return token, record
 
@@ -173,6 +178,9 @@ class CanaryRegistry:
             return {"matched": False, "action": "none"}
 
         ts = time.monotonic() if now is None else now
+        if rec.expires_at <= ts:
+            self._records_by_hash.pop(token_hash,None)
+            return {"matched":False,"action":"none"}
         is_cross_worker = presenter_root_jti != rec.root_jti
         rec.replayed_by_root_jti = presenter_root_jti
         rec.replayed_at = ts
@@ -288,6 +296,10 @@ class DecoyWorldPackGenerator:
         if self.llm_mode == "off":
             return False
         if root_jti in self._lineage_llm_used:
+            return False
+        if zone not in self._zone_llm_calls and len(self._zone_llm_calls)>=MAX_LINEAGES:
+            return False
+        if len(self._lineage_llm_used)>=MAX_LINEAGES*4:
             return False
         window = self._zone_llm_calls.setdefault(zone, [])
         cutoff = now - 3600.0
@@ -575,7 +587,7 @@ class DecoyVaultServer:
             )
 
         session = self.lru.get(root_jti, now=ts)
-        if session is None:
+        if session is None or session.incident_id != incident_id:
             world_pack = self.generator.generate_world_pack(
                 root_jti=root_jti,
                 zone=zone,
@@ -655,6 +667,16 @@ class DecoyVaultServer:
         self.served_requests += 1
         return 200, base_headers, body, delay_ms
 
+    def acquire_slot(self) -> bool:
+        if self._active_tarpit_slots >= self.max_global_tarpit_slots:
+            self.shed_429_count += 1
+            return False
+        self._active_tarpit_slots += 1
+        return True
+
+    def release_slot(self) -> None:
+        self._active_tarpit_slots -= 1
+
     async def handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
@@ -706,8 +728,7 @@ class DecoyVaultServer:
             return
 
         # Fast-429 shed when global tarpit slots are saturated
-        if self._active_tarpit_slots >= self.max_global_tarpit_slots:
-            self.shed_429_count += 1
+        if not self.acquire_slot():
             await self._send_json(
                 writer, 429, {"error": "VAULT_BUSY", "retry_after_seconds": 5}
             )
@@ -718,7 +739,6 @@ class DecoyVaultServer:
         incident_id = headers.get("x-vela-incident-id", "inc-local")
         critical_tier = headers.get("x-vela-critical-tier", "false").lower() == "true"
 
-        self._active_tarpit_slots += 1
         try:
             status, resp_headers, body, delay_ms = self.handle_decoy_request_sync(
                 root_jti=root_jti,
@@ -731,7 +751,7 @@ class DecoyVaultServer:
                 await asyncio.sleep(delay_ms / 1000.0)
             await self._send_json(writer, status, body, extra_headers=resp_headers)
         finally:
-            self._active_tarpit_slots -= 1
+            self.release_slot()
 
     async def _send_json(
         self,

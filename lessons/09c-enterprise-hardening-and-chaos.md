@@ -44,17 +44,7 @@ Never flip a brand-new workload straight into automated hard enforcement on Day 
 2. **Stage B (`2_shed_scope`):** Enable narrow scope-shedding only on non-critical workloads while `svc-billing` (`critical_tier=true`) stays exempt from kill.
 3. **Stage C (`enforce`):** Enable full bounded containment (`3_quarantine_lineage` with per-zone blast budgets).
 
-**Run (Local 9A onboarding check):**
-
-```bash
-# 1. Start in observe-only mode for a new workload lineage
-curl -fsS -X POST http://127.0.0.1:8080/contain \
-  -H 'Content-Type: application/json' \
-  -d '{"incident_id":"onboard-01","target_type":"lineage","target_id":"jti-onboard-demo","rung":"1_observe","budget_lane":"zone:orders","ttl_seconds":120}' \
-  | python3 -m json.tool
-```
-
-**Check:** Confirm benign traffic experiences **`0%` disruption** during `1_observe`, and every observed edge appears in `access_events` with `decision='allow_observe'`.
+The [local chaos test](../tests/mesh_chaos.py) creates a real lineage, submits `1_observe` with the operator identity and verifies that baseline reads still work. It then adds a quarantine for Step 2. Start a fresh Lesson 9A mesh with `make up-9a` before running the test.
 
 <details>
 <summary>GCP Mapping: VPC-SC Dry-Run → Enforce (with Solo-Account Fallback)</summary>
@@ -84,33 +74,11 @@ Now simulate a real **>30-second PostgreSQL outage** across both live `pep-1` an
 **Run (Local 9A chaos drill):**
 
 ```bash
-# Pause Postgres to simulate a hard network partition (>30s)
-docker compose -f deployment/docker-compose.yml pause postgres
-sleep 32
-
-# Probe 1: token-issuer /token/exchange MUST fail closed (503/403)
-curl -s -o /dev/null -w "token-issuer during outage: %{http_code}\n" \
-  -X POST http://127.0.0.1:8083/token/exchange \
-  -H 'Content-Type: application/json' \
-  -d '{"subject_token":"dummy","requested_scopes":["orders:read"]}'
-
-# Probe 2: pep-1 and pep-2 /readyz reflect degraded DB state while preserving cached revocations
-curl -s -o /dev/null -w "pep-1 /readyz during outage: %{http_code}\n" http://127.0.0.1:8081/readyz
-curl -s -o /dev/null -w "pep-2 /readyz during outage: %{http_code}\n" http://127.0.0.1:8082/readyz
-
-# Restore Postgres and confirm automatic recovery
-docker compose -f deployment/docker-compose.yml unpause postgres
-sleep 3
-curl -s -o /dev/null -w "pep-1 /readyz after recovery: %{http_code}\n" http://127.0.0.1:8081/readyz
+python3 tests/mesh_chaos.py
+cat practice/lesson-09c/outage-results.json
 ```
 
-**Check:**
-- `token-issuer` fails closed while Postgres is paused.
-- Cached revocations remain enforced across both `pep-1` and `pep-2`.
-- `svc-billing` baseline traffic stays alive (`critical_tier=true` fail-degraded), while novel edges and `vault` writes fail closed.
-- Unpausing Postgres restores `200` on `/readyz` automatically.
-
----
+This pauses the local Compose database for 32 seconds. The script resumes it in a cleanup block. If interrupted, run `docker compose -f deployment/docker-compose.yml unpause postgres`. Each gateway is checked for cached revocation, baseline reads and novel edges. A valid exchange must return 503 during the partition.
 
 ## Step 3 · Drill 3 — Signed, time-bounded break-glass override + OTel trace correlation
 
@@ -137,9 +105,7 @@ openssl dgst -sha256 -verify practice/lesson-09c/commander.pub \
   -signature practice/lesson-09c/break-glass.sig practice/lesson-09c/break-glass.json
 ```
 
-**Check:** Expect `Verified OK`. Every break-glass override and `CONTAIN_KILL_SWITCH` toggle is recorded via `append_audit_log(...)` carrying the same `trace_id`, letting you trace `root_jti → containment_action → audit_seq` in OpenTelemetry / Cloud Trace, and auto-expires after `ttl_seconds`.
-
----
+**Check** for `Verified OK`. This offline exercise verifies the ticket signature only. The lab does not ingest these tickets, enforce ticket expiry or export OpenTelemetry traces. For live changes use authenticated rollback and inspect the audit log.
 
 ## Step 4 · Drill 4 — Bad-policy & Cloud Run revision rollback rehearsal
 
@@ -149,44 +115,17 @@ Follow [`deployment/runbooks/03-break-glass-rollback.md`](../deployment/runbooks
 - **GCP Cloud Run (instant revision rollback):**
 
 ```bash
-# Route 100% traffic back to the last known-good pep-gateway revision in seconds
-gcloud run services update-traffic pep-gateway \
-  --region="$REGION" \
-  --to-revisions="pep-gateway-00001-known-good=100"
+# Set KNOWN_GOOD_REVISION to a verified previous revision before this optional drill.
+gcloud run services update-traffic vela-pep-gateway \
+  --project="$GCP_PROJECT_ID" --region="$GCP_REGION" \
+  --to-revisions="$KNOWN_GOOD_REVISION=100"
 ```
 
 ---
 
 ## Step 5 · Mini-project: complete your enterprise readiness drill dossier
 
-Record all four drill results in `practice/lesson-09c/enterprise-readiness-drill.json`:
-
-```bash
-cat <<'JSON' > practice/lesson-09c/enterprise-readiness-drill.json
-{
-  "lesson": "09c",
-  "onboarding_benign_disruption_rate": 0.0,
-  "fail_mode_matrix_verified": {
-    "token_issuer": "fail_closed",
-    "vault": "fail_closed_write_admin_novel",
-    "svc_billing": "fail_degraded_baseline_only",
-    "svc_orders": "fail_closed_novel_fail_open_baseline_read"
-  },
-  "cached_revocations_preserved_during_outage": true,
-  "break_glass_signature_verified": true,
-  "otel_trace_correlated": "4bf92f3577b34da6a3ce929d0e0e4736",
-  "audit_chain_intact": true,
-  "rollback_rehearsed": true
-}
-JSON
-```
-
-**Pass criterion:**
-- `0%` benign disruption during zero-downtime onboarding (`1_observe` → Rung 2 → enforce).
-- Live `>30s` DB-partition chaos drill matches all 4 rows of the Fail-Mode Matrix and preserves cached revocations.
-- Cryptographically signed break-glass override auto-expires/rolls back with an intact SHA-256 audit chain and correlated OTel/Cloud Trace ID.
-
-> **Track complete!** You have finished the **Enterprise Deployment Track (`9A → 9B → 9C`)**. Head back to the [Course Map](../README.md) to review your progress or jump into the independent **Advanced Local Track (`Lessons 10–13`)** to defend against multi-worker slow drips, decoy floods, and polymorphic agentic decoys.
+Record the measured outage results, signature verification output and any rollback you actually performed. Mark skipped cloud drills as untested. Keep all private keys out of the dossier.
 
 ---
 

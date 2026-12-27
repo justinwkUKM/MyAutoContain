@@ -1,38 +1,18 @@
-# MyAutoContain — Google Cloud (GCP) Enterprise Reference (`deployment/gcp/`)
+# Google Cloud sandbox
 
-This directory contains the Terraform and `gcloud` manifests for **Lesson 9B** (Independent Cloud Containment), **Lesson 9C** (Enterprise Hardening & Chaos), and the optional **Lesson 12** Isolated Decoy Sandbox.
+Follow [Lesson 9B](../../lessons/09b-gcp-independent-containment.md) for the exact setup, verification and teardown commands. Use a fresh dedicated project with billing enabled. This is a teaching deployment and has no production service-level guarantees.
 
-## What Gets Deployed
+## What the scripts do
 
-| Component | GCP Primitive | Notes & Guardrails |
-| --- | --- | --- |
-| **Control Plane & PEP** | Cloud Run (`vela-control-plane`, `vela-pep-gateway`) | Uses **Direct VPC Egress** + **Private Google Access** (`$0` idle; avoids legacy ~$15/mo Serverless VPC Access connectors). `pep-gateway` runs `CAEP_MODE=poll` with `<=2s` TTL so Cloud Run CPU throttling never freezes revocations. |
-| **Private Backends** | Cloud Run (`vela-svc-orders`, `vela-svc-billing`) | `INGRESS_TRAFFIC_INTERNAL_ONLY` + IAM invoker restricted strictly to `sa-vela-pep-gateway`. Direct external bypass returns `403`. |
-| **State & Audit DB** | Cloud SQL PostgreSQL 17 (`db-f1-micro`) | **IAM DB Auth** via Cloud SQL Auth Proxy (zero static DB passwords). For production, disable Public IP (`ipv4_enabled = false`) in favor of Private IP (PSA/PSC). |
-| **Secrets & Canaries** | Secret Manager + `DATA_READ` Audit Logs | `AccessSecretVersion` `DATA_READ` logs are explicitly enabled via `google_project_iam_audit_config` so canary replays trigger Pub/Sub alerts. |
-| **Break-Glass Signing** | Cloud KMS (`EC_SIGN_P256_SHA256`) | Defaults to `SOFTWARE` (`$0.06/mo`). Toggle `kms_protection_level = "HSM"` (`$2.50/mo`, 24h destroy delay) for enterprise hardware backing. |
-| **IAM Containment** | IAM v2 Deny Policy (`enable_iam_deny_policy`) | Uses FQDN whitelisted permissions and explicit `exceptionPrincipals` for `admin_principal` and `sa-vela-svc-billing` (`critical_tier=true`). |
-| **Perimeter** | VPC-SC Dry-Run (`enable_vpc_sc`) | Requires a GCP Organization. **Solo-Account Fallback:** leave `enable_vpc_sc = false` and rely on Cloud Run internal ingress + IAM Invoker + IAM v2 Deny. |
-| **Decoy Sandbox (L12)** | `decoy_project.tf` (`vela-decoy-vault`) | Hard-capped at `--max-instances=1`, `concurrency=64`, `cpu=1`, `memory=256Mi`, `timeout=15s`, zero prod IAM/VPC links. Optional Vertex AI Gemini Flash World-Pack toggle (`max 1 call/root_jti`, `<=512` tokens, per-zone quota cap, never raw attacker input). |
-| **Cost Guardrail** | `$5` GCP Billing Budget Alert | Attached when `billing_account_id` is supplied. |
+- `deploy.sh` stages a small build context, submits Cloud Build and applies Terraform. It needs Terraform 1.11+, gcloud, the Cloud SQL Auth Proxy v2 executable and the root Python requirements. Set `GCP_PROJECT_ID`, `GCP_REGION`, `GCP_ADMIN_PRINCIPAL` and `GCP_LAB_MEMBER`. The optional `GCP_BILLING_ACCOUNT_ID` enables a $5 alert.
+- `bootstrap.py` supplies fresh signing and decoy material via ephemeral Terraform inputs and write-only Secret Manager fields. A temporary database password initializes the schema through a local proxy. The bootstrap transaction clears that password. If initialization fails, rerun the deployment to rotate it or destroy the sandbox. Runtime services use Cloud SQL IAM users mapped to PostgreSQL permission groups.
+- The operator can act as three dedicated lab personas to demonstrate issuance, proposal and approval. This teaches the roles on a single account. Production separation of duties requires separate people and IAM grants. No backend grants unauthenticated access.
+- The gateway uses Direct VPC Egress, Private Google Access, Cloud Run service ID tokens and request-path policy refresh. Orders and billing are private. There is no cloud endpoint for real vault secrets. The optional decoy uses the same Python engine as the local mesh with mock generation and no database permissions. Use the default same-project configuration for this exercise. A separate decoy project needs its own API enablement, network design and image access.
+- `verify.py` records actual status codes and revision IDs without writing bearer tokens. Run the verifier from the same workstation and Terraform state directory used for deployment.
+- `destroy.sh` removes Terraform-managed resources. Artifact Registry and Cloud Build artifacts created outside Terraform can remain. KMS resources have separate lifecycles. Use a disposable project and check billing after cleanup.
 
-## Estimated Cost & Cleanup
+## Local checks
 
-- **4-hour ephemeral lab session:** **~$0.25–$0.50** (well under the `$5` budget alert).
-- **Deploy:**
-  ```bash
-  GCP_PROJECT_ID="your-project-id" \
-  GCP_ADMIN_PRINCIPAL="principal://goog/subject/you@example.com" \
-  GCP_BILLING_ACCOUNT_ID="XXXXXX-XXXXXX-XXXXXX" \
-  ./deployment/gcp/deploy.sh
-  ```
-- **Pause Cloud SQL overnight (`$0` compute):**
-  ```bash
-  GCP_PROJECT_ID="your-project-id" ./deployment/gcp/destroy.sh --pause-sql-only
-  ```
-- **Full teardown:**
-  ```bash
-  GCP_PROJECT_ID="your-project-id" \
-  GCP_ADMIN_PRINCIPAL="principal://goog/subject/you@example.com" \
-  ./deployment/gcp/destroy.sh
-  ```
+Run `terraform -chdir=deployment/gcp init -backend=false`, then `terraform -chdir=deployment/gcp validate` and `terraform -chdir=deployment/gcp test`. Both test plans mock Google providers, so no cloud credentials or resources are needed.
+
+See Google’s [Cloud Run service authentication guide](https://cloud.google.com/run/docs/authenticating/service-to-service) and [Cloud SQL IAM login guide](https://cloud.google.com/sql/docs/postgres/iam-logins).

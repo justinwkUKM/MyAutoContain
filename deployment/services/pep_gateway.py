@@ -11,13 +11,12 @@ Implements:
   evaluated *before* JWT signature rejection.
 - Explicit 4-Row Fail-Mode Matrix during DB outage (`vault`, `svc-billing`,
   `svc-orders`; `token-issuer` enforces Row 1 itself).
-- `CONTAIN_KILL_SWITCH=1` emergency bypass.
+- `CONTAIN_KILL_SWITCH=1` pauses new control-plane actions only.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import hmac
 import json
@@ -33,10 +32,10 @@ from typing import Any
 import aiohttp
 import psycopg
 from aiohttp import web
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from cryptography.hazmat.primitives import serialization
+from policy import authorize, decide_scope
+from runtime import CLOUD, connect
+from tokens import verify
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -56,7 +55,9 @@ JWT_PUBLIC_KEY_PATH = os.environ.get("JWT_PUBLIC_KEY_PATH", "/certs/jwt_es256.pu
 TLS_CERT = os.environ.get("TLS_CERT", "")
 TLS_KEY = os.environ.get("TLS_KEY", "")
 TLS_CA = os.environ.get("TLS_CA", "")
-DECOY_CANARY_KEY = os.environ.get("DECOY_CANARY_KEY", "vela-local-decoy-canary-key").encode("utf-8")
+DECOY_CANARY_KEY = os.environ.get(
+    "DECOY_CANARY_KEY", "vela-local-decoy-canary-key"
+).encode("utf-8")
 
 UPSTREAMS: dict[str, str] = {
     "svc-orders": os.environ.get("UPSTREAM_SVC_ORDERS", "https://svc-orders:8080"),
@@ -67,48 +68,21 @@ UPSTREAMS: dict[str, str] = {
 
 
 def kill_switch_enabled() -> bool:
-    return os.environ.get("CONTAIN_KILL_SWITCH", "0").strip().lower() in {"1", "true", "yes"}
+    return os.environ.get("CONTAIN_KILL_SWITCH", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
 
-def _b64url_decode(data: str) -> bytes:
-    padding = "=" * ((4 - len(data) % 4) % 4)
-    return base64.urlsafe_b64decode(data + padding)
-
-
-def _load_public_key() -> ec.EllipticCurvePublicKey | None:
-    p = Path(JWT_PUBLIC_KEY_PATH)
-    if p.exists():
-        key = serialization.load_pem_public_key(p.read_bytes())
-        if isinstance(key, ec.EllipticCurvePublicKey):
-            return key
-    logger.warning("JWT public key not found at %s", p)
-    return None
-
-
-PUBLIC_KEY = _load_public_key()
-
-
-def verify_es256_jwt(token: str) -> dict[str, Any]:
-    if PUBLIC_KEY is None:
-        raise ValueError("JWT public key not configured")
-    parts = token.split(".")
-    if len(parts) != 3:
-        raise ValueError("Malformed JWT")
-    signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
-    raw_sig = _b64url_decode(parts[2])
-    if len(raw_sig) != 64:
-        raise ValueError("Invalid ES256 signature length")
-    r = int.from_bytes(raw_sig[:32], "big")
-    s = int.from_bytes(raw_sig[32:], "big")
-    der_sig = encode_dss_signature(r, s)
-    try:
-        PUBLIC_KEY.verify(der_sig, signing_input, ec.ECDSA(hashes.SHA256()))
-    except InvalidSignature as exc:
-        raise ValueError("Invalid JWT signature") from exc
-    claims = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
-    if claims.get("exp", 0) <= int(time.time()):
-        raise ValueError("Token expired")
-    return claims
+PUBLIC_KEY = serialization.load_pem_public_key(
+    (
+        os.environ["JWT_PUBLIC_PEM"].encode()
+        if os.getenv("JWT_PUBLIC_PEM")
+        else Path(JWT_PUBLIC_KEY_PATH).read_bytes()
+    )
+)
+_refresh_lock = asyncio.Lock()
 
 
 @dataclass
@@ -122,55 +96,77 @@ class PolicySnapshot:
     critical_identities: set[str] = field(default_factory=set)
     revoked_root_jtis: set[str] = field(default_factory=set)
     degraded_effective_scopes: dict[str, set[str]] = field(default_factory=dict)
-    decoy_divert_root_jtis: set[str] = field(default_factory=set)
-    active_canary_hashes: dict[str, str] = field(default_factory=dict)  # hmac_hash -> root_jti
+    decoy_divert_root_jtis: dict[str, str] = field(default_factory=dict)
+    killed_identities: set[str] = field(default_factory=set)
+    zones: dict[str, str] = field(default_factory=dict)
+    grants: dict[str, set[str]] = field(default_factory=dict)
+    active_canary_hashes: dict[str, str] = field(
+        default_factory=dict
+    )  # hmac_hash -> root_jti
 
 
 SNAPSHOT = PolicySnapshot()
 
 
-def _refresh_snapshot_sync() -> None:
+def _refresh_snapshot_sync() -> PolicySnapshot:
     """Load identities, active revocations/degradations, and decoy canaries from PG."""
-    with psycopg.connect(DATABASE_URL, connect_timeout=2) as conn:
+    with connect(DATABASE_URL, connect_timeout=2) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT identity_id, critical_tier, baseline_targets FROM identities")
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            cur.execute(
+                "SELECT identity_id, critical_tier, baseline_targets, blast_zone, allowed_scopes FROM identities"
+            )
+            zones = {}
+            grants = {}
             baselines: dict[str, set[str]] = {}
             criticals: set[str] = set()
-            for ident_id, crit, targets in cur.fetchall():
+            for ident_id, crit, targets, zone, scopes in cur.fetchall():
+                zones[ident_id] = zone
+                grants[ident_id] = set(scopes)
                 baselines[ident_id] = set(targets or [])
                 if crit:
                     criticals.add(ident_id)
 
             cur.execute(
                 """
-                SELECT root_jti, status, effective_scopes
+                SELECT root_jti, status, effective_scopes, jti
                 FROM token_lineages
                 WHERE status IN ('degraded', 'quarantined', 'revoked')
                 """
             )
             revoked: set[str] = set()
             degraded: dict[str, set[str]] = {}
-            for root_jti, status, eff_scopes in cur.fetchall():
+            for root_jti, status, eff_scopes, jti in cur.fetchall():
                 if status in {"quarantined", "revoked"}:
                     revoked.add(root_jti)
                 elif status == "degraded":
-                    degraded[root_jti] = set(eff_scopes or [])
+                    degraded[jti] = set(eff_scopes or [])
 
             cur.execute(
                 """
-                SELECT target_id, rung, mode
+                SELECT target_id, rung, mode, incident_id, target_type
                 FROM containment_actions
-                WHERE target_type = 'lineage'
-                  AND status IN ('active', 'human_approved')
-                  AND expires_at > now()
+                WHERE status IN ('active', 'human_approved') AND expires_at > now()
+                ORDER BY created_at, action_id
                 """
             )
-            diverts: set[str] = set()
-            for target_id, rung, mode in cur.fetchall():
-                if mode == "decoy_divert":
-                    diverts.add(target_id)
-                if rung in {"3_quarantine_lineage", "4_hard_kill"}:
+            diverts = {}
+            kills = set()
+            enforced = set()
+            for target_id, rung, mode, incident, typ in cur.fetchall():
+                if typ == "identity" and rung == "4_hard_kill":
+                    kills.add(target_id)
+                elif typ == "lineage" and rung in {
+                    "3_quarantine_lineage",
+                    "4_hard_kill",
+                }:
                     revoked.add(target_id)
+                    if mode == "decoy_divert" and rung == "3_quarantine_lineage":
+                        diverts[target_id] = incident
+                    else:
+                        enforced.add(target_id)
+            for root in enforced:
+                diverts.pop(root, None)
 
             cur.execute(
                 """
@@ -182,31 +178,42 @@ def _refresh_snapshot_sync() -> None:
             )
             canaries = {row[0]: row[1] for row in cur.fetchall()}
 
-    # Atomic swap so in-flight requests never see a partial snapshot
-    SNAPSHOT.baseline_targets = baselines
-    SNAPSHOT.critical_identities = criticals
-    SNAPSHOT.revoked_root_jtis = revoked
-    SNAPSHOT.degraded_effective_scopes = degraded
-    SNAPSHOT.decoy_divert_root_jtis = diverts
-    SNAPSHOT.active_canary_hashes = canaries
-    SNAPSHOT.loaded = True
-    SNAPSHOT.db_healthy = True
-    SNAPSHOT.last_refresh_ts = time.monotonic()
+    return PolicySnapshot(
+        loaded=True,
+        db_healthy=True,
+        last_refresh_ts=time.monotonic(),
+        baseline_targets=baselines,
+        critical_identities=criticals,
+        revoked_root_jtis=revoked,
+        degraded_effective_scopes=degraded,
+        decoy_divert_root_jtis=diverts,
+        active_canary_hashes=canaries,
+        killed_identities=kills,
+        zones=zones,
+        grants=grants,
+    )
 
 
-async def refresh_snapshot() -> bool:
-    try:
-        await asyncio.to_thread(_refresh_snapshot_sync)
-        return True
-    except Exception as exc:
-        SNAPSHOT.db_healthy = False
-        logger.warning("Snapshot refresh failed (serving from last-known-good=%s): %s", SNAPSHOT.loaded, exc)
-        return False
+async def refresh_snapshot(force=True) -> bool:
+    global SNAPSHOT
+    async with _refresh_lock:
+        if (
+            not force
+            and time.monotonic() - SNAPSHOT.last_refresh_ts < CAEP_POLL_TTL_SECONDS
+        ):
+            return SNAPSHOT.db_healthy
+        try:
+            SNAPSHOT = await asyncio.to_thread(_refresh_snapshot_sync)
+            return True
+        except Exception as exc:
+            SNAPSHOT.db_healthy = False
+            logger.warning("Snapshot unavailable: %s", exc)
+            return False
 
 
 def _record_access_event_sync(event: dict[str, Any]) -> None:
     try:
-        with psycopg.connect(DATABASE_URL, connect_timeout=1) as conn:
+        with connect(DATABASE_URL, connect_timeout=1) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -234,14 +241,15 @@ def _record_access_event_sync(event: dict[str, Any]) -> None:
                     ),
                 )
             conn.commit()
-    except Exception:
-        # Telemetry write failure must never break outage fail-mode continuity
-        pass
+    except Exception as exc:
+        logger.warning("Access event write failed: %s", exc)
 
 
-def _log_canary_audit_sync(canary_hash: str, source_root_jti: str, replayed_by: str) -> None:
+def _log_canary_audit_sync(
+    canary_hash: str, source_root_jti: str, replayed_by: str
+) -> None:
     try:
-        with psycopg.connect(DATABASE_URL, connect_timeout=2) as conn:
+        with connect(DATABASE_URL, connect_timeout=2) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT append_audit_log(%s, %s, %s, %s::jsonb)",
@@ -287,13 +295,21 @@ async def _check_pre_jwt_canary(request: web.Request) -> web.Response | None:
     if not source_root_jti:
         return None
 
-    replayed_by = request.headers.get("X-Vela-Root-Jti", "unknown_worker")
+    replayed_by = "unknown_worker"
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        try:
+            replayed_by = verify(auth[7:], PUBLIC_KEY)["root_jti"]
+        except ValueError:
+            pass
     logger.warning(
         "CANARY TRIPWIRE: source_root_jti=%s replayed_by=%s",
         source_root_jti,
         replayed_by,
     )
-    await asyncio.to_thread(_log_canary_audit_sync, candidate_hmac, source_root_jti, replayed_by)
+    await asyncio.to_thread(
+        _log_canary_audit_sync, candidate_hmac, source_root_jti, replayed_by
+    )
     return web.json_response(
         {
             "error": "invalid_credential",
@@ -372,13 +388,17 @@ async def proxy_handler(request: web.Request) -> web.Response:
     tail = request.match_info.get("tail", "")
     target_resource = f"{service}:/{tail}"
 
-    if service not in UPSTREAMS:
+    if any(segment in {".", ".."} for segment in tail.split("/")) or any(
+        c in tail for c in "?#\\"
+    ):
+        raise web.HTTPBadRequest()
+    if service not in UPSTREAMS or service == "decoy-vault":
         return web.json_response({"error": "unknown_upstream_service"}, status=404)
 
     # In poll mode (Cloud Run 9B), refresh snapshot if TTL exceeded (<=2s)
-    if CAEP_MODE == "poll" or not SNAPSHOT.loaded:
-        if (time.monotonic() - SNAPSHOT.last_refresh_ts) >= CAEP_POLL_TTL_SECONDS:
-            await refresh_snapshot()
+    # Also bound staleness after a missed NOTIFY or a silent partition.
+    if time.monotonic() - SNAPSHOT.last_refresh_ts >= CAEP_POLL_TTL_SECONDS:
+        await refresh_snapshot(force=False)
 
     # 1. Pre-JWT Canary Tripwire (checked BEFORE JWT signature validation)
     canary_resp = await _check_pre_jwt_canary(request)
@@ -391,7 +411,7 @@ async def proxy_handler(request: web.Request) -> web.Response:
         return web.json_response({"error": "missing_bearer_svid"}, status=401)
     token = auth_header.removeprefix("Bearer ").strip()
     try:
-        claims = verify_es256_jwt(token)
+        claims = verify(token, PUBLIC_KEY)
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=401)
 
@@ -399,39 +419,41 @@ async def proxy_handler(request: web.Request) -> web.Response:
     root_jti = claims.get("root_jti", jti)
     identity_id = claims["sub"]
     token_scopes = set(claims.get("scopes") or [])
-    required_scope = request.headers.get("X-Required-Scope", "")
+    required_scope = decide_scope(service, request.method, "/" + tail)
+    snapshot = SNAPSHOT
 
-    # Cold-start safety: if snapshot still not loaded, fail closed
-    if not SNAPSHOT.loaded:
+    if not snapshot.loaded:
         return web.json_response({"error": "pep_not_warm_fail_closed"}, status=503)
-
-    known_baselines = SNAPSHOT.baseline_targets.get(identity_id, set())
-    novel_edge = target_resource not in known_baselines
-
-    # 3. Enforce containment from snapshot (preserved across DB outages!)
-    divert_to_decoy = False
-    decision = "allow"
-    status_code = 200
-
-    if not kill_switch_enabled():
-        if root_jti in SNAPSHOT.decoy_divert_root_jtis and identity_id not in SNAPSHOT.critical_identities:
-            divert_to_decoy = True
-            decision = "decoy_divert"
-        elif root_jti in SNAPSHOT.revoked_root_jtis:
-            decision = "deny_caep_revoked"
+    novel_edge = target_resource not in snapshot.baseline_targets.get(
+        identity_id, set()
+    )
+    effective = token_scopes & snapshot.grants.get(identity_id, set())
+    effective &= snapshot.degraded_effective_scopes.get(jti, token_scopes)
+    status = "active"
+    if identity_id in snapshot.killed_identities:
+        status = "revoked"
+    elif root_jti in snapshot.revoked_root_jtis:
+        status = "quarantined"
+    incident = snapshot.decoy_divert_root_jtis.get(root_jti)
+    decision = authorize(
+        status,
+        required_scope,
+        token_scopes,
+        effective,
+        divert=bool(incident)
+        and service == "vault"
+        and request.method == "GET"
+        and tail.startswith("vault/secrets/"),
+        critical=identity_id in snapshot.critical_identities,
+    )
+    divert_to_decoy = decision == "decoy_divert"
+    status_code = 403 if decision.startswith("deny_") else 200
+    if status_code == 200 and not divert_to_decoy and not snapshot.db_healthy:
+        allow, decision = _evaluate_fail_mode(
+            service, request.method, novel_edge, identity_id
+        )
+        if not allow:
             status_code = 403
-        elif root_jti in SNAPSHOT.degraded_effective_scopes:
-            eff_scopes = SNAPSHOT.degraded_effective_scopes[root_jti]
-            if required_scope and required_scope not in eff_scopes:
-                decision = "deny_shed_scope"
-                status_code = 403
-        elif not SNAPSHOT.db_healthy:
-            allow, outage_decision = _evaluate_fail_mode(service, request.method, novel_edge, identity_id)
-            decision = outage_decision
-            if not allow:
-                status_code = 403
-    else:
-        decision = "allow_kill_switch"
 
     if status_code != 200:
         latency_ms = round((time.monotonic() - start_ts) * 1000.0, 2)
@@ -442,7 +464,7 @@ async def proxy_handler(request: web.Request) -> web.Response:
                 "jti": jti,
                 "root_jti": root_jti,
                 "identity_id": identity_id,
-                "source_zone": "edge",
+                "source_zone": snapshot.zones.get(identity_id, "unknown"),
                 "target_service": service,
                 "target_resource": target_resource,
                 "action": request.method,
@@ -473,24 +495,43 @@ async def proxy_handler(request: web.Request) -> web.Response:
     forward_headers = {
         "X-Vela-Identity": identity_id,
         "X-Vela-Root-Jti": root_jti,
-        "X-Vela-Scopes": ",".join(sorted(token_scopes)),
+        "X-Vela-Scopes": ",".join(sorted(effective)),
         "X-Vela-PEP-Replica": REPLICA_ID,
     }
+    if divert_to_decoy:
+        forward_headers = {"X-Vela-Root-Jti": root_jti, "X-Vela-Incident-Id": incident}
+    if CLOUD:
+        if not upstream_base.startswith("https://") or not upstream_base.endswith(
+            ".run.app"
+        ):
+            raise web.HTTPServiceUnavailable()
+        from google.auth.transport.requests import Request
+        from google.oauth2.id_token import fetch_id_token
+
+        upstream_token = await asyncio.to_thread(
+            fetch_id_token, Request(), upstream_base
+        )
+        forward_headers["Authorization"] = "Bearer " + upstream_token
     body_bytes = await request.read()
     try:
         async with client_session.request(
             request.method,
             upstream_url,
             headers=forward_headers,
+            allow_redirects=False,
             data=body_bytes if body_bytes else None,
             timeout=aiohttp.ClientTimeout(total=5),
         ) as upstream_resp:
             resp_body = await upstream_resp.read()
             resp_status = upstream_resp.status
-            resp_content_type = upstream_resp.headers.get("Content-Type", "application/json")
+            resp_content_type = upstream_resp.headers.get(
+                "Content-Type", "application/json"
+            )
     except Exception as exc:
-        logger.error("Upstream call to %s failed: %s", upstream_url, exc)
-        return web.json_response({"error": "upstream_unavailable"}, status=502)
+        logger.warning("Upstream call to %s failed: %s", target_service, exc)
+        resp_body = b'{"error":"upstream_unavailable"}'
+        resp_status = 502
+        resp_content_type = "application/json"
 
     latency_ms = round((time.monotonic() - start_ts) * 1000.0, 2)
     await asyncio.to_thread(
@@ -500,7 +541,7 @@ async def proxy_handler(request: web.Request) -> web.Response:
             "jti": jti,
             "root_jti": root_jti,
             "identity_id": identity_id,
-            "source_zone": "edge",
+            "source_zone": snapshot.zones.get(identity_id, "unknown"),
             "target_service": target_service,
             "target_resource": target_resource,
             "action": request.method,
@@ -531,19 +572,25 @@ async def _caep_listener_loop(app: web.Application) -> None:
                 logger.info("Subscribed to PostgreSQL LISTEN caep_revocations")
                 await refresh_snapshot()
                 async for notify in aconn.notifies():
-                    logger.info("CAEP NOTIFY received on %s: %s", REPLICA_ID, notify.payload[:160])
+                    logger.info(
+                        "CAEP NOTIFY received on %s: %s",
+                        REPLICA_ID,
+                        notify.payload[:160],
+                    )
                     await refresh_snapshot()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             SNAPSHOT.db_healthy = False
-            logger.warning("LISTEN caep_revocations disconnected (retrying in 2s): %s", exc)
+            logger.warning(
+                "LISTEN caep_revocations disconnected (retrying in 2s): %s", exc
+            )
             await asyncio.sleep(2)
 
 
 async def _start_bg(app: web.Application) -> None:
     # Build mTLS client context for talking to internal backends
-    client_ssl: ssl.SSLContext | bool = False
+    client_ssl: ssl.SSLContext | bool = True
     if TLS_CA:
         ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=TLS_CA)
         if TLS_CERT and TLS_KEY:
@@ -597,7 +644,9 @@ def create_app() -> web.Application:
 def main() -> None:
     app = create_app()
     ssl_ctx = _build_server_ssl()
-    logger.info("Starting pep-gateway replica=%s mode=%s port=%s", REPLICA_ID, CAEP_MODE, PORT)
+    logger.info(
+        "Starting pep-gateway replica=%s mode=%s port=%s", REPLICA_ID, CAEP_MODE, PORT
+    )
     web.run_app(app, host="0.0.0.0", port=PORT, ssl_context=ssl_ctx)
 
 

@@ -17,6 +17,7 @@ deployment/gcp/*.tfstate*
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 
 # Generated lab data and learner notes
 generated/

@@ -18,6 +18,8 @@
 
 ## Step-by-Step Chaos Drill (9A Local Compose)
 
+Run `python3 tests/mesh_chaos.py` on the disposable mesh for the automated drill. For manual inspection, follow the steps below with the certificates and HTTPS commands in [Lesson 9A](../../lessons/09a-local-enterprise-mesh.md).
+
 1. **Pre-outage state:**
    - Mint a root SVID for `svc-billing`, `svc-orders`, and `staging-worker`.
    - Quarantine `staging-worker`'s `root_jti` via `POST https://127.0.0.1:8080/containment/actions` (`rung=3_quarantine_lineage`).
@@ -31,9 +33,9 @@
 3. **Verify all 4 Fail-Mode Matrix rows + Outage Snapshot Invariant:**
    - **Outage Snapshot Invariant:** Replay `staging-worker`'s quarantined SVID against `pep-1` and `pep-2` → MUST STILL return `403 deny_caep_revoked` (outage never un-revokes quarantined tokens!).
    - **Row 1 (`token-issuer`):** Call `POST https://127.0.0.1:8083/token/exchange` → MUST return `503 lineage_store_unavailable_fail_closed`.
-   - **Row 2 (`vault`):** Send `POST /vault/secrets/customer-export` via `pep-1` → MUST return `403 outage_fail_closed_vault`.
-   - **Row 3 (`svc-billing`):** Send `GET /svc-billing/billing/charge` with valid `svc-orders` SVID (baseline edge) → MUST return `200`; send novel edge → MUST return `403`.
-   - **Row 4 (`svc-orders`):** Send `GET /svc-orders/orders/status` (baseline read) → MUST return `200`; send novel edge → MUST return `403 outage_fail_closed_novel`.
+   - **Row 2 (`vault`):** Send `POST /vault/vault/secrets/customer-export` via `pep-1` → MUST return `403`.
+   - **Row 3 (`svc-billing`):** Send `POST /svc-billing/billing/charge` with valid `svc-orders` SVID (baseline edge) → MUST return `200`; send novel edge → MUST return `403`.
+   - **Row 4 (`svc-orders`):** Send `GET /svc-orders/orders/status` (baseline read) → MUST return `200`; send novel edge → MUST return `403`.
 
 4. **Verify Cold-Start Invariant:**
    - While `vela-postgres` is paused, restart `pep-2`:

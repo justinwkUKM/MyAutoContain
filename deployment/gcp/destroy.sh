@@ -24,7 +24,7 @@ if [[ "${MODE}" == "--pause-sql-only" ]]; then
     gcloud sql instances patch vela-autocontain-pg17 \
         --activation-policy=NEVER \
         --project="${PROJECT_ID}"
-    echo "[gcp-destroy] Cloud SQL paused ($0 compute while stopped)."
+    echo "[gcp-destroy] Cloud SQL paused. Storage and other costs can continue."
     exit 0
 fi
 
@@ -33,7 +33,9 @@ IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/vela-services:lat
 
 echo "[gcp-destroy] Running terraform destroy..."
 cd "${SCRIPT_DIR}"
-terraform destroy -auto-approve \
+LAB_MEMBER="${GCP_LAB_MEMBER:-user:$(gcloud config get-value account)}"
+terraform destroy -input=false -auto-approve \
+    -var="lab_member=${LAB_MEMBER}" \
     -var="project_id=${PROJECT_ID}" \
     -var="region=${REGION}" \
     -var="container_image=${IMAGE_URI}" \

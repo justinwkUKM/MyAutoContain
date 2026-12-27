@@ -4,7 +4,7 @@ output "pep_gateway_url" {
 }
 
 output "control_plane_url" {
-  description = "Internal URL of the Vela Control Plane Cloud Run service."
+  description = "IAM-protected URL of the Vela Control Plane Cloud Run service."
   value       = google_cloud_run_v2_service.control_plane.uri
 }
 

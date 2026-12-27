@@ -2,14 +2,14 @@
 # =============================================================================
 # MyAutoContain — Google Cloud (GCP) Ephemeral Lab Deploy Script (Lesson 9B/9C)
 # =============================================================================
-# Estimated 4-hour lab cost: ~$0.25-$0.50 (under $5 budget guardrail).
+# Billable sandbox. A billing alert does not cap spending.
 # Always run ./deployment/gcp/destroy.sh when finished!
 # =============================================================================
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ID="${GCP_PROJECT_ID:-}"
-REGION="${GCP_REGION:-us-central1}"
+PROJECT_ID="${GCP_PROJECT_ID:-${1:-}}"
+REGION="${GCP_REGION:-${2:-us-central1}}"
 ADMIN_PRINCIPAL="${GCP_ADMIN_PRINCIPAL:-}"
 BILLING_ACCOUNT_ID="${GCP_BILLING_ACCOUNT_ID:-}"
 
@@ -18,8 +18,23 @@ if [[ -z "${PROJECT_ID}" || -z "${ADMIN_PRINCIPAL}" ]]; then
     exit 1
 fi
 
+for tool in terraform cloud-sql-proxy python3 gcloud; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+done
+python3 -c 'import psycopg, cryptography'
+LAB_MEMBER="${GCP_LAB_MEMBER:-user:$(gcloud config get-value account)}"
+BUILD_DIR="$(mktemp -d)"
+trap 'rm -rf "$BUILD_DIR"' EXIT
+# Stage a minimal, credential-free build context. Never upload the project tree.
+mkdir -p "$BUILD_DIR/deployment/services" "$BUILD_DIR/scripts"
+cp "$SCRIPT_DIR"/../services/*.py "$SCRIPT_DIR"/../services/requirements.txt "$BUILD_DIR/deployment/services/"
+cp "$SCRIPT_DIR/../services/Dockerfile" "$BUILD_DIR/Dockerfile"
+cp "$SCRIPT_DIR/../../scripts/decoy_vault.py" "$BUILD_DIR/scripts/"
 echo "[gcp-deploy] Enabling required GCP APIs in ${PROJECT_ID}..."
 gcloud services enable \
+    cloudbuild.googleapis.com \
+    iamcredentials.googleapis.com \
+    billingbudgets.googleapis.com \
     run.googleapis.com \
     sqladmin.googleapis.com \
     secretmanager.googleapis.com \
@@ -32,7 +47,7 @@ gcloud services enable \
     --project="${PROJECT_ID}"
 
 REPO_NAME="vela-autocontain"
-IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/vela-services:latest"
+IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/vela-services:lab-$(date +%s)"
 
 if ! gcloud artifacts repositories describe "${REPO_NAME}" --location="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
     echo "[gcp-deploy] Creating Artifact Registry repository ${REPO_NAME}..."
@@ -43,18 +58,25 @@ if ! gcloud artifacts repositories describe "${REPO_NAME}" --location="${REGION}
 fi
 
 echo "[gcp-deploy] Building & pushing container image via Cloud Build..."
-gcloud builds submit "${SCRIPT_DIR}/../services" \
+gcloud builds submit "$BUILD_DIR" \
     --tag="${IMAGE_URI}" \
     --project="${PROJECT_ID}"
 
 echo "[gcp-deploy] Applying Terraform stack..."
 cd "${SCRIPT_DIR}"
-terraform init -upgrade
-terraform apply -auto-approve \
+terraform init -input=false
+terraform validate
+TF_VAR_lab_material="$(python3 bootstrap.py material)"
+export TF_VAR_lab_material
+terraform apply -input=false -auto-approve \
+    -var="lab_member=${LAB_MEMBER}" \
+    -var="bootstrap_version=$(date +%s)" \
     -var="project_id=${PROJECT_ID}" \
     -var="region=${REGION}" \
     -var="container_image=${IMAGE_URI}" \
     -var="admin_principal=${ADMIN_PRINCIPAL}" \
     -var="billing_account_id=${BILLING_ACCOUNT_ID}"
 
+python3 bootstrap.py initialize
+unset TF_VAR_lab_material
 echo "[gcp-deploy] Done. Remember to run ./deployment/gcp/destroy.sh after your lab session."

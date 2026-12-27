@@ -25,7 +25,7 @@ variable "admin_principal" {
 }
 
 variable "billing_account_id" {
-  description = "Optional GCP Billing Account ID to attach the mandatory $5 lab budget alert."
+  description = "Optional GCP Billing Account ID to attach a $5 lab budget alert."
   type        = string
   default     = ""
 }

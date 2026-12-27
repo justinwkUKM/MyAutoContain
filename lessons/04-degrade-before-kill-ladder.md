@@ -216,7 +216,7 @@ Review `practice/lesson-04/blast-replay-report.json` and confirm all three cases
 <details>
 <summary>Second-pass build spec (architecture note)</summary>
 
-In Lesson 9A, `control-plane` runs offline blast-radius replay against the last 15 minutes of `access_events` before promoting any proposed action to `active`. In Lesson 8, you will add the **4-Row Fail-Mode Matrix** for what each tier (`token-issuer`, `vault`, `svc-billing`, `svc-orders`) does when the database itself becomes unreachable.
+The replay here is an offline exercise. Lesson 9A applies live budget, approval and critical-tier checks. In Lesson 8, you will add the **4-Row Fail-Mode Matrix** for what each tier (`token-issuer`, `vault`, `svc-billing`, `svc-orders`) does when the database itself becomes unreachable.
 
 </details>
 

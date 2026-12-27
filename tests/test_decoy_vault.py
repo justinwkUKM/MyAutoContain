@@ -190,3 +190,13 @@ def test_asyncio_http_server_and_fast_429_shedding() -> None:
             decoy._active_tarpit_slots = 0
 
     asyncio.run(_run())
+
+
+def test_canary_matches_incident_across_first_paths_and_expires():
+    registry = dv.CanaryRegistry(b"lab-canary")
+    args = dict(root_jti="root", incident_id="case", decoy_seed_hash="seed", now=100, ttl_seconds=5)
+    first, _ = registry.mint_canary(resource_path="/vault/secrets/a", **args)
+    second, _ = registry.mint_canary(resource_path="/vault/secrets/b", **args)
+    assert first == second
+    assert registry.check_pre_jwt_tripwire(first, "other", now=104)["matched"]
+    assert not registry.check_pre_jwt_tripwire(second, "other", now=105)["matched"]

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from aiohttp import web
+from runtime import PEP, peer
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -64,6 +65,8 @@ async def readyz(_request: web.Request) -> web.Response:
 
 
 async def handle_service_request(request: web.Request) -> web.Response:
+    if REQUIRE_MTLS and peer(request) != PEP:
+        raise web.HTTPForbidden()
     path = "/" + request.match_info.get("tail", "")
     payload: dict[str, Any] = {
         "service": SERVICE_NAME,

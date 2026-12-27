@@ -1,17 +1,5 @@
-"""Vela Fulfillment Control Plane (NIST SP 800-207 PE / PA).
-
-Responsibilities:
-- Startup & periodic expiry sweep using `SELECT ... FOR UPDATE SKIP LOCKED`
-  + `UPDATE ... RETURNING`, restoring `token_lineages` only when no other
-  active action covers `root_jti` and recording one audit entry per row.
-- Bounded containment action creation with `critical_tier=true` guard,
-  `blast_budgets` `SELECT ... FOR UPDATE` + `(lane_id, root_jti)` deduplication.
-- Atomic stale-approval binding (`AND state_hash=%s AND version=%s AND
-  approval_expires_at > now()`) inside a locked transaction.
-- Signed RFC 8417 CAEP Security Event Token (SET) push via PostgreSQL
-  `NOTIFY caep_revocations` (omitting `exp` per RFC 8417).
-- Deterministic `decoy_canaries` HMAC derivation (never storing plaintext).
-- Global `CONTAIN_KILL_SWITCH` emergency bypass.
+"""Lab policy administrator. Serialize transitions, debit budgets on activation,
+reconcile all remaining actions and notify the gateway in one transaction.
 """
 
 from __future__ import annotations
@@ -26,15 +14,16 @@ import os
 import ssl
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
 
 import psycopg
 from aiohttp import web
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from policy import KILL, OBSERVE, QUARANTINE, SHED, Rule, budget_allows, reconcile
+from runtime import APPROVER, OPERATOR, authenticated, connect, serialize
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -47,17 +36,25 @@ DATABASE_URL = os.environ.get(
     "DATABASE_URL",
     "postgresql://engine_writer:engine_writer_local_dev@postgres:5432/myautocontain",
 )
-JWT_PRIVATE_KEY_PATH = os.environ.get("JWT_PRIVATE_KEY_PATH", "/certs/jwt_es256.key")
+CAEP_PRIVATE_KEY_PATH = os.environ.get("CAEP_PRIVATE_KEY_PATH", "/certs/caep.key")
 TLS_CERT = os.environ.get("TLS_CERT", "")
 TLS_KEY = os.environ.get("TLS_KEY", "")
 TLS_CA = os.environ.get("TLS_CA", "")
 SWEEP_INTERVAL_SECONDS = int(os.environ.get("SWEEP_INTERVAL_SECONDS", "15"))
-DECOY_MASTER_KEY = os.environ.get("DECOY_MASTER_KEY", "vela-local-decoy-master-key").encode("utf-8")
-DECOY_CANARY_KEY = os.environ.get("DECOY_CANARY_KEY", "vela-local-decoy-canary-key").encode("utf-8")
+DECOY_MASTER_KEY = os.environ.get(
+    "DECOY_MASTER_KEY", "vela-local-decoy-master-key"
+).encode("utf-8")
+DECOY_CANARY_KEY = os.environ.get(
+    "DECOY_CANARY_KEY", "vela-local-decoy-canary-key"
+).encode("utf-8")
 
 
 def kill_switch_enabled() -> bool:
-    return os.environ.get("CONTAIN_KILL_SWITCH", "0").strip().lower() in {"1", "true", "yes"}
+    return os.environ.get("CONTAIN_KILL_SWITCH", "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -65,12 +62,17 @@ def _b64url_encode(data: bytes) -> str:
 
 
 def _load_signing_key() -> ec.EllipticCurvePrivateKey:
-    p = Path(JWT_PRIVATE_KEY_PATH)
-    if p.exists():
-        key = serialization.load_pem_private_key(p.read_bytes(), password=None)
+    p = Path(CAEP_PRIVATE_KEY_PATH)
+    if os.getenv("CAEP_PRIVATE_PEM") or p.exists():
+        key = serialization.load_pem_private_key(
+            os.environ["CAEP_PRIVATE_PEM"].encode()
+            if os.getenv("CAEP_PRIVATE_PEM")
+            else p.read_bytes(),
+            password=None,
+        )
         if isinstance(key, ec.EllipticCurvePrivateKey):
             return key
-    return ec.generate_private_key(ec.SECP256R1())
+    raise RuntimeError("Missing CAEP signing key")
 
 
 SIGNING_KEY = _load_signing_key()
@@ -82,7 +84,7 @@ def sign_caep_set(event_type: str, root_jti: str, action_id: str, rung: str) -> 
     Per RFC 8417 Section 2.2, SETs MUST NOT include an `exp` claim; they use
     `iat` and a unique `jti` instead.
     """
-    header = {"alg": "ES256", "typ": "secevent+jwt", "kid": "vela-es256-v1"}
+    header = {"alg": "ES256", "typ": "secevent+jwt", "kid": "vela-caep-v1"}
     payload = {
         "iss": "spiffe://vela.internal/ns/prod/sa/control-plane",
         "iat": int(time.time()),
@@ -106,176 +108,458 @@ def sign_caep_set(event_type: str, root_jti: str, action_id: str, rung: str) -> 
     return f"{signing_input}.{_b64url_encode(raw_sig)}"
 
 
-def compute_live_state_hash(cur: psycopg.Cursor[Any], target_type: str, target_id: str) -> str:
-    """Compute a deterministic SHA-256 fingerprint of live target state."""
-    if target_type == "lineage":
+def _db_connect():
+    return connect(DATABASE_URL, row_factory=psycopg.rows.dict_row)
+
+
+def audit(cur, actor, event, subject, **payload):
+    cur.execute(
+        "SELECT append_audit_log(%s,%s,%s,%s::jsonb)",
+        (actor, event, subject, json.dumps(payload)),
+    )
+
+
+def resolve(cur, typ, target):
+    if typ == "identity":
         cur.execute(
-            """
-            SELECT jti, status, effective_scopes
-            FROM token_lineages
-            WHERE root_jti = %s
-            ORDER BY jti
-            """,
-            (target_id,),
-        )
-        rows = [
-            {"jti": r[0], "status": r[1], "effective_scopes": list(r[2] or [])}
-            for r in cur.fetchall()
-        ]
-    elif target_type == "identity":
-        cur.execute(
-            """
-            SELECT identity_id, critical_tier, allowed_scopes, baseline_targets
-            FROM identities
-            WHERE identity_id = %s
-            """,
-            (target_id,),
-        )
-        row = cur.fetchone()
-        rows = (
-            [
-                {
-                    "identity_id": row[0],
-                    "critical_tier": row[1],
-                    "allowed_scopes": list(row[2] or []),
-                    "baseline_targets": list(row[3] or []),
-                }
-            ]
-            if row
-            else []
+            "SELECT * FROM identities WHERE identity_id=%s FOR UPDATE", (target,)
         )
     else:
-        rows = [{"target_type": target_type, "target_id": target_id}]
+        cur.execute(
+            """SELECT i.* FROM identities i JOIN token_lineages t USING(identity_id)
+            WHERE t.jti=%s AND t.root_jti=t.jti FOR UPDATE OF i""",
+            (target,),
+        )
+    identity = cur.fetchone()
+    if not identity:
+        raise web.HTTPNotFound(text="unknown_target")
+    return identity
 
-    canonical = json.dumps(rows, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
 
-
-def derive_decoy_canary(root_jti: str, incident_id: str) -> tuple[str, str, str]:
-    """Deterministically derive (canary_secret, canary_hmac_hash, decoy_seed_hash).
-
-    The plaintext `canary_secret` (`vela_sk_live_<base64url>`) is NEVER stored
-    in PostgreSQL — only `canary_hmac_hash` is persisted in `decoy_canaries`.
-    """
-    raw_material = hmac.new(
-        DECOY_CANARY_KEY,
-        f"{root_jti}||{incident_id}".encode("utf-8"),
-        hashlib.sha256,
-    ).digest()
-    canary_secret = f"vela_sk_live_{_b64url_encode(raw_material[:24])}"
-    canary_hmac_hash = hmac.new(
-        DECOY_CANARY_KEY,
-        canary_secret.encode("utf-8"),
-        hashlib.sha256,
+def fingerprint(cur, identity, typ, target):
+    cur.execute(
+        """SELECT jti,root_jti,status,effective_scopes,issued_scopes FROM token_lineages
+        WHERE identity_id=%s AND (%s='identity' OR root_jti=%s) ORDER BY jti FOR UPDATE""",
+        (identity["identity_id"], typ, target),
+    )
+    state = [identity, cur.fetchall()]
+    return hashlib.sha256(
+        json.dumps(state, sort_keys=True, default=str).encode()
     ).hexdigest()
-    decoy_seed_hash = hmac.new(
-        DECOY_MASTER_KEY,
-        root_jti.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-    return canary_secret, canary_hmac_hash, decoy_seed_hash
 
 
-def _db_connect() -> psycopg.Connection[Any]:
-    return psycopg.connect(DATABASE_URL, connect_timeout=3)
-
-
-def _notify_caep(cur: psycopg.Cursor[Any], payload: dict[str, Any]) -> None:
-    cur.execute("SELECT pg_notify('caep_revocations', %s)", (json.dumps(payload),))
-
-
-def run_expiry_sweep() -> list[dict[str, Any]]:
-    """Sweep expired containment actions using FOR UPDATE SKIP LOCKED + RETURNING.
-
-    Restores `token_lineages` ONLY when no other active/human_approved action
-    covers the same `root_jti`, and records one audit entry per returned row.
-    """
-    expired_rows: list[dict[str, Any]] = []
-    with _db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                WITH due AS (
-                    SELECT action_id
-                    FROM containment_actions
-                    WHERE status IN ('active', 'human_approved')
-                      AND expires_at <= now()
-                    FOR UPDATE SKIP LOCKED
+def reconcile_identity(cur, identity, now, change):
+    cur.execute(
+        """SELECT * FROM containment_actions WHERE status IN ('active','human_approved')
+        AND expires_at > %s AND ((target_type='identity' AND target_id=%s)
+        OR (target_type='lineage' AND target_id IN
+          (SELECT root_jti FROM token_lineages WHERE identity_id=%s)))""",
+        (now, identity, identity),
+    )
+    actions = cur.fetchall()
+    cur.execute(
+        """SELECT jti, root_jti, issued_scopes, status, effective_scopes,
+                  prior_status, prior_scopes FROM token_lineages
+           WHERE identity_id=%s AND (%s='identity' OR root_jti=%s) FOR UPDATE""",
+        (identity, change["target_type"], change["target_id"]),
+    )
+    for token in cur.fetchall():
+        rules = [
+            Rule(a["rung"], a["shed_scopes"], a["mode"], a["expires_at"].timestamp())
+            for a in actions
+            if a["target_type"] == "identity" or a["target_id"] == token["root_jti"]
+        ]
+        # Preserve restrictions that predated this controller's first action.
+        prior = token["prior_status"] or token["status"]
+        original = (
+            token["prior_scopes"]
+            if token["prior_scopes"] is not None
+            else token["effective_scopes"]
+        )
+        original = sorted(set(original) & set(token["issued_scopes"]))
+        if prior != "active":
+            rules.append(
+                Rule(
+                    {"quarantined": QUARANTINE, "revoked": KILL, "degraded": SHED}[
+                        prior
+                    ]
                 )
-                UPDATE containment_actions ca
-                SET status = 'expired',
-                    version = ca.version + 1
-                FROM due
-                WHERE ca.action_id = due.action_id
-                RETURNING ca.action_id, ca.target_type, ca.target_id, ca.rung, ca.incident_id
-                """
             )
-            returned = cur.fetchall()
-            for action_id, target_type, target_id, rung, incident_id in returned:
-                restored = False
-                if target_type == "lineage":
-                    cur.execute(
-                        """
-                        SELECT 1
-                        FROM containment_actions
-                        WHERE target_type = 'lineage'
-                          AND target_id = %s
-                          AND status IN ('active', 'human_approved')
-                          AND expires_at > now()
-                        LIMIT 1
-                        """,
-                        (target_id,),
-                    )
-                    if cur.fetchone() is None:
-                        cur.execute(
-                            """
-                            UPDATE token_lineages
-                            SET status = 'active',
-                                effective_scopes = issued_scopes,
-                                revoked_at = NULL
-                            WHERE root_jti = %s
-                              AND status IN ('degraded', 'quarantined', 'revoked')
-                            """,
-                            (target_id,),
-                        )
-                        restored = True
+        managed = any(
+            a["rung"] != OBSERVE
+            and (a["target_type"] == "identity" or a["target_id"] == token["root_jti"])
+            for a in actions
+        )
+        status, scopes = reconcile(original, rules, now.timestamp())
+        cur.execute(
+            """UPDATE token_lineages SET status=%s, effective_scopes=%s, prior_status=%s, prior_scopes=%s,
+            revoked_at=CASE WHEN %s IN ('revoked','quarantined') THEN COALESCE(revoked_at,%s)
+                            ELSE NULL END WHERE jti=%s""",
+            (
+                status,
+                scopes,
+                prior if managed else None,
+                original if managed else None,
+                status,
+                now,
+                token["jti"],
+            ),
+        )
 
-                cur.execute(
-                    "SELECT append_audit_log(%s, %s, %s, %s::jsonb)",
-                    (
-                        "control-plane",
-                        "containment_expired_rollback",
-                        target_id,
-                        json.dumps(
-                            {
-                                "action_id": action_id,
-                                "incident_id": incident_id,
-                                "rung": rung,
-                                "lineage_restored": restored,
-                            }
-                        ),
-                    ),
-                )
-                _notify_caep(
-                    cur,
-                    {
-                        "type": "containment_expired",
-                        "action_id": action_id,
-                        "target_type": target_type,
-                        "target_id": target_id,
-                        "lineage_restored": restored,
-                    },
-                )
-                expired_rows.append(
-                    {
-                        "action_id": action_id,
-                        "target_type": target_type,
-                        "target_id": target_id,
-                        "lineage_restored": restored,
-                    }
-                )
-        conn.commit()
-    return expired_rows
+
+def notify(cur, a, event):
+    data = {
+        "type": event,
+        "action_id": a["action_id"],
+        "target_type": a["target_type"],
+        "target_id": a["target_id"],
+        "rung": a["rung"],
+    }
+    if event == "caep_revocation":
+        kind = (
+            "session-revoked"
+            if a["rung"] in {QUARANTINE, KILL}
+            else "token-claims-change"
+        )
+        data["caep_set"] = sign_caep_set(
+            "https://schemas.openid.net/secevent/caep/event-type/" + kind,
+            a["target_id"],
+            a["action_id"],
+            a["rung"],
+        )
+    cur.execute("SELECT pg_notify('caep_revocations',%s)", (json.dumps(data),))
+    return data.get("caep_set")
+
+
+def retire(cur, a, now, status, actor):
+    cur.execute(
+        "UPDATE containment_actions SET status=%s,version=version+1 WHERE action_id=%s",
+        (status, a["action_id"]),
+    )
+    ident = a["affected_identity"]
+    if not ident:
+        cur.execute(
+            "SELECT identity_id FROM token_lineages WHERE root_jti=%s LIMIT 1",
+            (a["target_id"],),
+        )
+        row = cur.fetchone()
+        ident = (
+            a["target_id"]
+            if a["target_type"] == "identity"
+            else (row or {}).get("identity_id")
+        )
+    if ident and a["status"] != "pending_approval" and a["rung"] != OBSERVE:
+        reconcile_identity(cur, ident, now, a)
+    event = "containment_" + status
+    audit(cur, actor, event, a["target_id"], action_id=a["action_id"], rung=a["rung"])
+    notify(cur, a, event)
+    return {"action_id": a["action_id"], "status": status}
+
+
+def sweep(cur, now):
+    cur.execute(
+        """SELECT * FROM containment_actions WHERE
+        (status IN ('active','human_approved') AND expires_at<=%s)
+        OR (status='pending_approval' AND LEAST(expires_at,approval_expires_at)<=%s)
+        ORDER BY action_id FOR UPDATE SKIP LOCKED""",
+        (now, now),
+    )
+    return [retire(cur, a, now, "expired", "control-plane") for a in cur.fetchall()]
+
+
+def run_expiry_sweep():
+    with _db_connect() as conn, conn.cursor() as cur:
+        serialize(cur)
+        return sweep(
+            cur, cur.execute("SELECT clock_timestamp() AS ts").fetchone()["ts"]
+        )
+
+
+def charge(cur, action, now):
+    lane = action["budget_lane"]
+    cur.execute("SELECT * FROM blast_budgets WHERE lane_id=%s FOR UPDATE", (lane,))
+    b = cur.fetchone()
+    if not b:
+        raise web.HTTPBadRequest(text="unknown_budget_lane")
+    window = timedelta(seconds=b["window_seconds"])
+    if b["window_reset_at"] <= now:
+        b.update(current_actions=0, window_reset_at=now + window, breaker_tripped=False)
+    cur.execute(
+        """SELECT count(*) AS n,count(*) FILTER (WHERE status_code>=500) AS errors
+        FROM access_events WHERE source_zone=%s AND ts>=%s AND ts<=%s""",
+        (lane, now - window, now),
+    )
+    stats = cur.fetchone()
+    tripped = b["breaker_tripped"] or (
+        stats["n"] > 0
+        and stats["errors"] / stats["n"] >= b["circuit_breaker_error_rate"]
+    )
+    cur.execute(
+        """SELECT target_type,target_id,affected_identity FROM containment_actions
+        WHERE budget_lane=%s AND charged_at>=%s""",
+        (lane, b["window_reset_at"] - window),
+    )
+    receipts = cur.fetchall()
+    duplicate = any(
+        r["target_type"] == action["target_type"]
+        and r["target_id"] == action["target_id"]
+        for r in receipts
+    )
+    ok = budget_allows(
+        used=b["current_actions"],
+        max_actions=b["max_actions"],
+        affected={r["affected_identity"] for r in receipts},
+        max_identities=b["max_affected_identities"],
+        identity=action["affected_identity"],
+        duplicate=duplicate,
+        tripped=tripped,
+    )
+    if lane == "emergency" and not duplicate:
+        # No source zone may consume the entire shared emergency lane.
+        cur.execute(
+            """SELECT count(*) AS n FROM containment_actions a
+            JOIN identities i ON a.affected_identity=i.identity_id
+            WHERE a.budget_lane='emergency' AND a.charged_at>=%s
+            AND i.blast_zone=(SELECT blast_zone FROM identities WHERE identity_id=%s)""",
+            (b["window_reset_at"] - window, action["affected_identity"]),
+        )
+        ok = ok and cur.fetchone()["n"] < 2
+    debit = ok and not duplicate
+    cur.execute(
+        """UPDATE blast_budgets SET current_actions=%s,window_reset_at=%s,breaker_tripped=%s
+        WHERE lane_id=%s""",
+        (b["current_actions"] + int(debit), b["window_reset_at"], tripped, lane),
+    )
+    if debit:
+        cur.execute(
+            "UPDATE containment_actions SET charged_at=%s WHERE action_id=%s",
+            (now, action["action_id"]),
+        )
+    return ok
+
+
+def register_canary(cur, a):
+    root, incident = a["target_id"], a["incident_id"]
+    material = f"{root}||{incident}".encode()
+    token = "vela_sk_live_" + _b64url_encode(
+        hmac.digest(DECOY_CANARY_KEY, material, "sha256")[:24]
+    )
+    digest = hmac.new(DECOY_CANARY_KEY, token.encode(), hashlib.sha256).hexdigest()
+    seed = hmac.new(DECOY_MASTER_KEY, root.encode(), hashlib.sha256).hexdigest()
+    cur.execute(
+        """INSERT INTO decoy_canaries(canary_id,canary_hmac_hash,root_jti,incident_id,
+        decoy_seed_hash,resource_path,expires_at) VALUES(%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(canary_hmac_hash) DO UPDATE SET expires_at=greatest(decoy_canaries.expires_at,excluded.expires_at),
+        status='active'""",
+        (
+            "cnry-" + digest[:16],
+            digest,
+            root,
+            incident,
+            seed,
+            "/vault/secrets/*",
+            a["expires_at"],
+        ),
+    )
+
+
+def apply_action(cur, a, identity, actor, now, *, approval=False):
+    if identity["critical_tier"] and a["rung"] in {QUARANTINE, KILL}:
+        status = "blocked_by_critical"
+    elif not approval and a["approval_expires_at"]:
+        status = "pending_approval"
+    elif a["rung"] != OBSERVE and not charge(cur, a, now):
+        status = "blocked_by_budget"
+    else:
+        status = "human_approved" if approval else "active"
+    cur.execute(
+        """UPDATE containment_actions SET status=%s,version=version+%s,approved_by=%s
+        WHERE action_id=%s RETURNING version""",
+        (
+            status,
+            int(approval),
+            actor if status == "human_approved" else None,
+            a["action_id"],
+        ),
+    )
+    result = dict(
+        action_id=a["action_id"],
+        status=status,
+        rung=a["rung"],
+        mode=a["mode"],
+        state_hash=a["state_hash"],
+        version=cur.fetchone()["version"],
+        expires_at=a["expires_at"].isoformat(),
+    )
+    if status in {"active", "human_approved"} and a["rung"] != OBSERVE:
+        reconcile_identity(cur, identity["identity_id"], now, a)
+        if a["mode"] == "decoy_divert":
+            register_canary(cur, a)
+        result["caep_set"] = notify(cur, a, "caep_revocation")
+    audit(
+        cur,
+        actor,
+        "containment_" + status,
+        a["target_id"],
+        action_id=a["action_id"],
+        rung=a["rung"],
+        incident_id=a["incident_id"],
+        budget_lane=a["budget_lane"],
+        mode=a["mode"],
+        state_hash=a["state_hash"],
+    )
+    return result
+
+
+def duration(body, key, default):
+    value = body.get(key, default)
+    if type(value) is not int or not 1 <= value <= 900:
+        raise web.HTTPBadRequest(text="invalid_" + key)
+    return timedelta(seconds=value)
+
+
+def propose(cur, body, actor, now):
+    typ, target = body.get("target_type", "lineage"), body.get("target_id")
+    rung, mode = body.get("rung", SHED), body.get("mode", "enforce")
+    scopes = body.get("shed_scopes", [])
+    incident = body.get("incident_id", "inc-" + uuid.uuid4().hex)
+    if (
+        not isinstance(target, str)
+        or not 1 <= len(target) <= 256
+        or not isinstance(incident, str)
+        or not 1 <= len(incident) <= 128
+        or not incident.isascii()
+        or not incident.isprintable()
+        or incident.strip() != incident
+        or typ not in ("lineage", "identity")
+        or rung not in (OBSERVE, SHED, QUARANTINE, KILL)
+        or (typ == "identity") != (rung == KILL)
+        or mode not in ("enforce", "decoy_divert")
+        or (mode == "decoy_divert" and rung != QUARANTINE)
+        or not isinstance(scopes, list)
+        or not all(isinstance(s, str) and s for s in scopes)
+        or (rung == SHED) != bool(scopes)
+        or type(body.get("require_approval", False)) is not bool
+    ):
+        raise web.HTTPBadRequest(text="invalid_action")
+    identity = resolve(cur, typ, target)
+    lane = body.get("budget_lane", identity["blast_zone"])
+    if lane != identity["blast_zone"] and not (lane == "emergency" and rung == SHED):
+        raise web.HTTPBadRequest(text="wrong_budget_lane")
+    if not set(scopes) <= set(identity["allowed_scopes"]):
+        raise web.HTTPBadRequest(text="invalid_shed_scope")
+    ttl = duration(body, "ttl_seconds", 900)
+    expires = now + ttl
+    pending = rung == KILL or body.get("require_approval", False) or lane == "emergency"
+    deadline = (
+        min(expires, now + duration(body, "approval_ttl_seconds", 300))
+        if pending
+        else None
+    )
+    cur.execute(
+        """INSERT INTO containment_actions(action_id,incident_id,target_type,target_id,rung,mode,
+        shed_scopes,budget_lane,reason_evidence,ttl_seconds,expires_at,state_hash,approval_expires_at,
+        status,affected_identity) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,'pending_approval',%s)
+        RETURNING *""",
+        (
+            "act-" + uuid.uuid4().hex,
+            incident,
+            typ,
+            target,
+            rung,
+            mode,
+            scopes,
+            lane,
+            json.dumps(body.get("reason_evidence", {})),
+            ttl.seconds,
+            expires,
+            fingerprint(cur, identity, typ, target),
+            deadline,
+            identity["identity_id"],
+        ),
+    )
+    return apply_action(cur, cur.fetchone(), identity, actor, now)
+
+
+def transact(operation, actor, body, action_id):
+    with _db_connect() as conn, conn.cursor() as cur:
+        serialize(cur)
+        now = cur.execute("SELECT clock_timestamp() AS ts").fetchone()["ts"]
+        sweep(cur, now)
+        if operation != "rollback" and kill_switch_enabled():
+            audit(cur, actor, "kill_switch_bypass", action_id or "new")
+            return {"status": "skipped", "reason": "CONTAIN_KILL_SWITCH_ACTIVE"}, 200
+        if operation == "create":
+            result = propose(cur, body, actor, now)
+            return result, 201 if result["status"] in {
+                "pending_approval",
+                "active",
+            } else 200
+        cur.execute(
+            "SELECT * FROM containment_actions WHERE action_id=%s FOR UPDATE",
+            (action_id,),
+        )
+        a = cur.fetchone()
+        if not a:
+            raise web.HTTPNotFound()
+        if operation == "rollback":
+            if a["status"] not in {"pending_approval", "active", "human_approved"}:
+                return {"error": "action_not_active"}, 409
+            return retire(cur, a, now, "rolled_back", actor), 200
+        identity = resolve(cur, a["target_type"], a["target_id"])
+        live = fingerprint(cur, identity, a["target_type"], a["target_id"])
+        if (
+            a["status"] != "pending_approval"
+            or not a["approval_expires_at"]
+            or min(a["approval_expires_at"], a["expires_at"]) <= now
+            or a["state_hash"] != live
+            or body.get("state_hash") != live
+            or type(body.get("version")) is not int
+            or body["version"] != a["version"]
+            or identity["identity_id"] != a["affected_identity"]
+        ):
+            audit(cur, actor, "approval_rejected_stale_state", action_id)
+            return {"error": "approval_conflict_or_expired"}, 409
+        return apply_action(cur, a, identity, actor, now, approval=True), 200
+
+
+async def mutate(request, operation):
+    actor = request["principal"]
+    if actor != (APPROVER if operation == "approve" else OPERATOR):
+        raise web.HTTPForbidden()
+    try:
+        body = await request.json() if request.can_read_body else {}
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest()
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest()
+    try:
+        result, status = await asyncio.to_thread(
+            transact, operation, actor, body, request.match_info.get("action_id")
+        )
+    except psycopg.Error:
+        logger.exception("Policy transaction failed")
+        raise web.HTTPServiceUnavailable()
+    return web.json_response(result, status=status)
+
+
+async def create_action(request):
+    return await mutate(request, "create")
+
+
+async def approve_action(request):
+    return await mutate(request, "approve")
+
+
+async def rollback_action(request):
+    return await mutate(request, "rollback")
+
+
+async def trigger_sweep(request):
+    if request["principal"] != OPERATOR:
+        raise web.HTTPForbidden()
+    swept = await asyncio.to_thread(run_expiry_sweep)
+    return web.json_response({"swept_count": len(swept), "swept": swept})
 
 
 async def healthz(_request: web.Request) -> web.Response:
@@ -292,7 +576,7 @@ async def readyz(_request: web.Request) -> web.Response:
     try:
         with _db_connect() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT 1")
+                cur.execute("SELECT 1 FROM containment_actions LIMIT 1")
         return web.json_response(
             {
                 "status": "ready",
@@ -302,514 +586,9 @@ async def readyz(_request: web.Request) -> web.Response:
         )
     except Exception as exc:
         logger.error("Control-plane readiness DB check failed: %s", exc)
-        return web.json_response({"status": "unready", "error": "db_unreachable"}, status=503)
-
-
-async def create_action(request: web.Request) -> web.Response:
-    body = await request.json()
-    incident_id = body.get("incident_id", f"inc-{uuid.uuid4().hex[:10]}")
-    target_type = body.get("target_type", "lineage")
-    target_id = body.get("target_id")
-    rung = body.get("rung", "2_shed_scope")
-    mode = body.get("mode", "enforce")
-    shed_scopes = list(body.get("shed_scopes") or [])
-    budget_lane = body.get("budget_lane", "zone:staging")
-    ttl_seconds = int(body.get("ttl_seconds", 900))
-    reason_evidence = body.get("reason_evidence") or {}
-    require_approval = bool(body.get("require_approval", False))
-    approval_ttl_seconds = int(body.get("approval_ttl_seconds", 300))
-
-    if not target_id:
-        return web.json_response({"error": "target_id is required"}, status=400)
-
-    if kill_switch_enabled():
-        with _db_connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT append_audit_log(%s, %s, %s, %s::jsonb)",
-                    (
-                        "control-plane",
-                        "kill_switch_bypass",
-                        target_id,
-                        json.dumps({"incident_id": incident_id, "rung": rung}),
-                    ),
-                )
-            conn.commit()
         return web.json_response(
-            {"status": "skipped", "reason": "CONTAIN_KILL_SWITCH_ACTIVE"},
-            status=200,
+            {"status": "unready", "error": "db_unreachable"}, status=503
         )
-
-    action_id = f"act-{uuid.uuid4().hex[:12]}"
-    now_dt = datetime.now(timezone.utc)
-    expires_at = now_dt + timedelta(seconds=ttl_seconds)
-    approval_expires_at = now_dt + timedelta(seconds=approval_ttl_seconds) if require_approval else None
-
-    with _db_connect() as conn:
-        with conn.cursor() as cur:
-            # 1. Check critical_tier protection
-            is_critical = False
-            if target_type == "identity":
-                cur.execute("SELECT critical_tier FROM identities WHERE identity_id = %s", (target_id,))
-                r = cur.fetchone()
-                is_critical = bool(r and r[0])
-            elif target_type == "lineage":
-                cur.execute(
-                    """
-                    SELECT i.critical_tier
-                    FROM token_lineages tl
-                    JOIN identities i ON i.identity_id = tl.identity_id
-                    WHERE tl.root_jti = %s
-                    LIMIT 1
-                    """,
-                    (target_id,),
-                )
-                r = cur.fetchone()
-                is_critical = bool(r and r[0])
-
-            state_hash = compute_live_state_hash(cur, target_type, target_id)
-
-            if is_critical and (rung in {"3_quarantine_lineage", "4_hard_kill"} or mode == "decoy_divert"):
-                status = "blocked_by_critical"
-                cur.execute(
-                    """
-                    INSERT INTO containment_actions (
-                        action_id, incident_id, target_type, target_id, rung, mode,
-                        shed_scopes, budget_lane, reason_evidence, ttl_seconds,
-                        expires_at, state_hash, version, approval_expires_at, status
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, 1, %s, %s)
-                    """,
-                    (
-                        action_id, incident_id, target_type, target_id, rung, mode,
-                        shed_scopes, budget_lane, json.dumps(reason_evidence), ttl_seconds,
-                        expires_at, state_hash, approval_expires_at, status,
-                    ),
-                )
-                cur.execute(
-                    "SELECT append_audit_log(%s, %s, %s, %s::jsonb)",
-                    (
-                        "control-plane",
-                        "containment_blocked_by_critical",
-                        target_id,
-                        json.dumps({"action_id": action_id, "rung": rung, "mode": mode}),
-                    ),
-                )
-                conn.commit()
-                return web.json_response(
-                    {"action_id": action_id, "status": status, "state_hash": state_hash},
-                    status=200,
-                )
-
-            # 2. Emergency-lane anti-abuse cap (never blind 4_hard_kill)
-            if budget_lane == "emergency" and rung == "4_hard_kill":
-                rung = "2_shed_scope"
-
-            # 3. Lock blast_budgets row + deduplicate by (budget_lane, target_id)
-            cur.execute(
-                """
-                SELECT max_actions, current_actions, breaker_tripped, window_seconds, window_reset_at
-                FROM blast_budgets
-                WHERE lane_id = %s
-                FOR UPDATE
-                """,
-                (budget_lane,),
-            )
-            budget_row = cur.fetchone()
-            status = "pending_approval" if require_approval else "active"
-
-            if budget_row:
-                max_actions, current_actions, breaker_tripped, window_seconds, window_reset_at = budget_row
-                if window_reset_at <= now_dt:
-                    current_actions = 0
-                    cur.execute(
-                        """
-                        UPDATE blast_budgets
-                        SET current_actions = 0,
-                            window_reset_at = now() + (%s || ' seconds')::interval
-                        WHERE lane_id = %s
-                        """,
-                        (str(window_seconds), budget_lane),
-                    )
-                # Deduplicate within active window by (lane_id, target_id)
-                cur.execute(
-                    """
-                    SELECT 1 FROM containment_actions
-                    WHERE budget_lane = %s
-                      AND target_id = %s
-                      AND status IN ('active', 'human_approved')
-                      AND created_at >= now() - (%s || ' seconds')::interval
-                    LIMIT 1
-                    """,
-                    (budget_lane, target_id, str(window_seconds)),
-                )
-                already_counted = cur.fetchone() is not None
-
-                if breaker_tripped or (not already_counted and current_actions >= max_actions):
-                    status = "blocked_by_budget"
-                elif not already_counted and status == "active":
-                    cur.execute(
-                        "UPDATE blast_budgets SET current_actions = current_actions + 1 WHERE lane_id = %s",
-                        (budget_lane,),
-                    )
-
-            cur.execute(
-                """
-                INSERT INTO containment_actions (
-                    action_id, incident_id, target_type, target_id, rung, mode,
-                    shed_scopes, budget_lane, reason_evidence, ttl_seconds,
-                    expires_at, state_hash, version, approval_expires_at, status
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, 1, %s, %s)
-                """,
-                (
-                    action_id, incident_id, target_type, target_id, rung, mode,
-                    shed_scopes, budget_lane, json.dumps(reason_evidence), ttl_seconds,
-                    expires_at, state_hash, approval_expires_at, status,
-                ),
-            )
-
-            caep_set_token: str | None = None
-            canary_info: dict[str, str] | None = None
-
-            if status == "active" and target_type == "lineage":
-                if rung == "2_shed_scope":
-                    cur.execute(
-                        """
-                        UPDATE token_lineages
-                        SET status = 'degraded',
-                            effective_scopes = ARRAY(
-                                SELECT unnest(effective_scopes)
-                                EXCEPT
-                                SELECT unnest(%s::text[])
-                            )
-                        WHERE root_jti = %s AND status = 'active'
-                        """,
-                        (shed_scopes, target_id),
-                    )
-                elif rung in {"3_quarantine_lineage", "4_hard_kill"}:
-                    new_lineage_status = "quarantined" if rung == "3_quarantine_lineage" else "revoked"
-                    cur.execute(
-                        """
-                        UPDATE token_lineages
-                        SET status = %s,
-                            revoked_at = now()
-                        WHERE root_jti = %s
-                        """,
-                        (new_lineage_status, target_id),
-                    )
-
-                # Derive deterministic decoy canary if mode='decoy_divert'
-                if mode == "decoy_divert":
-                    canary_secret, canary_hmac_hash, decoy_seed_hash = derive_decoy_canary(
-                        target_id, incident_id
-                    )
-                    canary_id = f"cnry-{uuid.uuid4().hex[:10]}"
-                    cur.execute(
-                        """
-                        INSERT INTO decoy_canaries (
-                            canary_id, canary_hmac_hash, root_jti, incident_id,
-                            decoy_seed_hash, resource_path, expires_at, status
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'active')
-                        ON CONFLICT (canary_hmac_hash) DO NOTHING
-                        """,
-                        (
-                            canary_id,
-                            canary_hmac_hash,
-                            target_id,
-                            incident_id,
-                            decoy_seed_hash,
-                            "/vault/secrets/fulfillment-db-ro",
-                            expires_at,
-                        ),
-                    )
-                    canary_info = {
-                        "canary_id": canary_id,
-                        "canary_hmac_hash": canary_hmac_hash,
-                        "decoy_seed_hash": decoy_seed_hash,
-                        "canary_secret_for_decoy_pack": canary_secret,
-                    }
-
-                caep_set_token = sign_caep_set(
-                    "https://schemas.openid.net/secevent/caep/event-type/session-revoked",
-                    target_id,
-                    action_id,
-                    rung,
-                )
-                _notify_caep(
-                    cur,
-                    {
-                        "type": "caep_revocation",
-                        "action_id": action_id,
-                        "target_type": target_type,
-                        "target_id": target_id,
-                        "rung": rung,
-                        "mode": mode,
-                        "shed_scopes": shed_scopes,
-                        "caep_set": caep_set_token,
-                    },
-                )
-
-            cur.execute(
-                "SELECT append_audit_log(%s, %s, %s, %s::jsonb)",
-                (
-                    "control-plane",
-                    f"containment_{status}",
-                    target_id,
-                    json.dumps(
-                        {
-                            "action_id": action_id,
-                            "incident_id": incident_id,
-                            "rung": rung,
-                            "mode": mode,
-                            "budget_lane": budget_lane,
-                            "state_hash": state_hash,
-                        }
-                    ),
-                ),
-            )
-        conn.commit()
-
-    resp: dict[str, Any] = {
-        "action_id": action_id,
-        "status": status,
-        "rung": rung,
-        "mode": mode,
-        "state_hash": state_hash,
-        "version": 1,
-        "expires_at": expires_at.isoformat(),
-    }
-    if caep_set_token:
-        resp["caep_set"] = caep_set_token
-    if canary_info:
-        resp["decoy_canary"] = canary_info
-    return web.json_response(resp, status=201 if status in {"active", "pending_approval"} else 200)
-
-
-async def approve_action(request: web.Request) -> web.Response:
-    """Atomic stale-approval binding (`AND state_hash=%s AND version=%s`)."""
-    action_id = request.match_info["action_id"]
-    body = await request.json()
-    approved_by = body.get("approved_by")
-    expected_state_hash = body.get("state_hash")
-    expected_version = body.get("version")
-
-    if not approved_by or not expected_state_hash or expected_version is None:
-        return web.json_response(
-            {"error": "approved_by, state_hash, and version are required"},
-            status=400,
-        )
-
-    with _db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT target_type, target_id, rung, shed_scopes
-                FROM containment_actions
-                WHERE action_id = %s
-                FOR UPDATE
-                """,
-                (action_id,),
-            )
-            row = cur.fetchone()
-            if not row:
-                return web.json_response({"error": "action_not_found"}, status=404)
-
-            target_type, target_id, rung, shed_scopes = row
-            live_hash = compute_live_state_hash(cur, target_type, target_id)
-
-            if live_hash != expected_state_hash:
-                cur.execute(
-                    "SELECT append_audit_log(%s, %s, %s, %s::jsonb)",
-                    (
-                        approved_by,
-                        "approval_rejected_stale_state",
-                        action_id,
-                        json.dumps(
-                            {
-                                "expected_state_hash": expected_state_hash,
-                                "live_state_hash": live_hash,
-                                "expected_version": expected_version,
-                            }
-                        ),
-                    ),
-                )
-                conn.commit()
-                return web.json_response(
-                    {
-                        "error": "stale_state_hash",
-                        "expected_state_hash": expected_state_hash,
-                        "live_state_hash": live_hash,
-                    },
-                    status=409,
-                )
-
-            cur.execute(
-                """
-                UPDATE containment_actions
-                SET status = 'human_approved',
-                    approved_by = %s,
-                    version = version + 1
-                WHERE action_id = %s
-                  AND status = 'pending_approval'
-                  AND state_hash = %s
-                  AND version = %s
-                  AND approval_expires_at > now()
-                RETURNING action_id, version
-                """,
-                (approved_by, action_id, expected_state_hash, int(expected_version)),
-            )
-            updated = cur.fetchone()
-            if not updated:
-                cur.execute(
-                    "SELECT append_audit_log(%s, %s, %s, %s::jsonb)",
-                    (
-                        approved_by,
-                        "approval_rejected_version_or_expired",
-                        action_id,
-                        json.dumps(
-                            {
-                                "expected_state_hash": expected_state_hash,
-                                "expected_version": expected_version,
-                            }
-                        ),
-                    ),
-                )
-                conn.commit()
-                return web.json_response(
-                    {"error": "approval_conflict_or_expired"},
-                    status=409,
-                )
-
-            new_version = updated[1]
-            if target_type == "lineage":
-                if rung == "2_shed_scope":
-                    cur.execute(
-                        """
-                        UPDATE token_lineages
-                        SET status = 'degraded',
-                            effective_scopes = ARRAY(
-                                SELECT unnest(effective_scopes)
-                                EXCEPT
-                                SELECT unnest(%s::text[])
-                            )
-                        WHERE root_jti = %s
-                        """,
-                        (list(shed_scopes or []), target_id),
-                    )
-                elif rung in {"3_quarantine_lineage", "4_hard_kill"}:
-                    cur.execute(
-                        "UPDATE token_lineages SET status = 'revoked', revoked_at = now() WHERE root_jti = %s",
-                        (target_id,),
-                    )
-
-            cur.execute(
-                "SELECT append_audit_log(%s, %s, %s, %s::jsonb)",
-                (
-                    approved_by,
-                    "containment_human_approved",
-                    action_id,
-                    json.dumps({"target_id": target_id, "rung": rung, "version": new_version}),
-                ),
-            )
-            _notify_caep(
-                cur,
-                {
-                    "type": "caep_revocation",
-                    "action_id": action_id,
-                    "target_type": target_type,
-                    "target_id": target_id,
-                    "rung": rung,
-                },
-            )
-        conn.commit()
-
-    return web.json_response(
-        {
-            "action_id": action_id,
-            "status": "human_approved",
-            "approved_by": approved_by,
-            "version": new_version,
-        }
-    )
-
-
-async def rollback_action(request: web.Request) -> web.Response:
-    action_id = request.match_info["action_id"]
-    body = await request.json() if request.can_read_body else {}
-    actor = body.get("actor", "operator")
-
-    with _db_connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE containment_actions
-                SET status = 'rolled_back',
-                    version = version + 1
-                WHERE action_id = %s
-                  AND status IN ('active', 'human_approved', 'pending_approval')
-                RETURNING target_type, target_id, rung
-                """,
-                (action_id,),
-            )
-            row = cur.fetchone()
-            if not row:
-                return web.json_response({"error": "action_not_active"}, status=404)
-
-            target_type, target_id, rung = row
-            restored = False
-            if target_type == "lineage":
-                cur.execute(
-                    """
-                    SELECT 1 FROM containment_actions
-                    WHERE target_type = 'lineage'
-                      AND target_id = %s
-                      AND status IN ('active', 'human_approved')
-                      AND expires_at > now()
-                    LIMIT 1
-                    """,
-                    (target_id,),
-                )
-                if cur.fetchone() is None:
-                    cur.execute(
-                        """
-                        UPDATE token_lineages
-                        SET status = 'active',
-                            effective_scopes = issued_scopes,
-                            revoked_at = NULL
-                        WHERE root_jti = %s
-                        """,
-                        (target_id,),
-                    )
-                    restored = True
-
-            cur.execute(
-                "SELECT append_audit_log(%s, %s, %s, %s::jsonb)",
-                (
-                    actor,
-                    "containment_rolled_back",
-                    target_id,
-                    json.dumps({"action_id": action_id, "rung": rung, "lineage_restored": restored}),
-                ),
-            )
-            _notify_caep(
-                cur,
-                {
-                    "type": "containment_rolled_back",
-                    "action_id": action_id,
-                    "target_type": target_type,
-                    "target_id": target_id,
-                    "lineage_restored": restored,
-                },
-            )
-        conn.commit()
-
-    return web.json_response(
-        {"action_id": action_id, "status": "rolled_back", "lineage_restored": restored}
-    )
-
-
-async def trigger_sweep(_request: web.Request) -> web.Response:
-    swept = await asyncio.to_thread(run_expiry_sweep)
-    return web.json_response({"swept_count": len(swept), "swept": swept})
 
 
 async def _background_sweeper(app: web.Application) -> None:
@@ -857,7 +636,7 @@ def _build_ssl_context() -> ssl.SSLContext | None:
 
 
 def create_app() -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[authenticated])
     app.on_startup.append(_start_bg)
     app.on_cleanup.append(_stop_bg)
     app.router.add_get("/healthz", healthz)

@@ -331,3 +331,13 @@ INSERT INTO identities (
         ARRAY['svc-billing:/billing/refunds', 'vault:/vault/public-keys']
     )
 ON CONFLICT (identity_id) DO NOTHING;
+
+-- Fixed-window budget receipts survive action rollback and expiry.
+ALTER TABLE containment_actions ADD COLUMN IF NOT EXISTS charged_at TIMESTAMPTZ;
+ALTER TABLE containment_actions ADD COLUMN IF NOT EXISTS affected_identity TEXT;
+CREATE INDEX IF NOT EXISTS idx_charges ON containment_actions(budget_lane, charged_at)
+    WHERE charged_at IS NOT NULL;
+
+-- Remember the restrictions in force before the first managed action.
+ALTER TABLE token_lineages ADD COLUMN IF NOT EXISTS prior_status TEXT;
+ALTER TABLE token_lineages ADD COLUMN IF NOT EXISTS prior_scopes TEXT[];

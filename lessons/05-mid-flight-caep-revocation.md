@@ -45,6 +45,7 @@ python3 - <<'PY'
 import base64, json, time, uuid
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
 
 def b64u(b: bytes) -> str:
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
@@ -79,11 +80,16 @@ assert "exp" not in set_payload, "RFC 8417 SETs must omit exp!"
 
 signing_input = f"{b64u(json.dumps(header, separators=(',', ':')).encode())}.{b64u(json.dumps(set_payload, separators=(',', ':')).encode())}"
 sig = priv.sign(signing_input.encode(), ec.ECDSA(hashes.SHA256()))
-set_jwt = f"{signing_input}.{b64u(sig)}"
+r, s = decode_dss_signature(sig)
+raw = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+set_jwt = f"{signing_input}.{b64u(raw)}"
 
 # Verify signature at PEP / token-issuer
 h_b64, p_b64, s_b64 = set_jwt.split(".")
-pub.verify(base64.urlsafe_b64decode(pad(s_b64)), f"{h_b64}.{p_b64}".encode(), ec.ECDSA(hashes.SHA256()))
+raw = base64.urlsafe_b64decode(pad(s_b64))
+assert len(raw) == 64
+signature = encode_dss_signature(int.from_bytes(raw[:32],"big"),int.from_bytes(raw[32:],"big"))
+pub.verify(signature, f"{h_b64}.{p_b64}".encode(), ec.ECDSA(hashes.SHA256()))
 verified = json.loads(base64.urlsafe_b64decode(pad(p_b64)))
 print("Verified RFC 8417 CAEP SET:", json.dumps(verified, indent=2))
 PY
@@ -248,7 +254,7 @@ Verify `practice/lesson-05/caep-eviction-log.json` shows the side-by-side compar
 <details>
 <summary>Second-pass build spec (architecture note)</summary>
 
-In Lesson 9A, `control-plane` publishes `NOTIFY caep_revocations, '<root_jti>'` inside PostgreSQL, and both `pep-1` and `pep-2` (plus `token-issuer`) listen on `caep_revocations` to evict caches across every replica in `<2s`. In Lesson 9B (Cloud Run), setting `CAEP_MODE=poll` switches `pep-gateway` to `<=2s` request-path polling so `--cpu-throttling` never stalls revocation delivery.
+In Lesson 9A the control plane sends a PostgreSQL notification after a state change. Each gateway treats the notification as a hint and reloads authoritative policy from the database. The issuer checks current database state on every exchange. This lab does not implement a full SSF event receiver.
 
 </details>
 

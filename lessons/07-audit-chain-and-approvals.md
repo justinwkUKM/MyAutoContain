@@ -111,6 +111,8 @@ if tampered:
     tampered[0]["actor"] = "tampered-actor"
 tampered_ok, tampered_errs = verify_chain(tampered)
 
+with open("practice/lesson-07/tamper-check.json","w") as f:
+    json.dump({"detected":bool(rows) and intact_ok and not tampered_ok},f)
 print(f"Intact chain valid   : {intact_ok} (rows={len(rows)}, errors={intact_errs})")
 print(f"Tampered chain valid : {tampered_ok} (errors={tampered_errs})")
 PY
@@ -213,7 +215,7 @@ for r in rows:
 report = {
     "audit_chain_rows": len(rows),
     "audit_chain_intact": chain_intact,
-    "tamper_detected_on_mutation": True,
+    "tamper_detected_on_mutation": json.load(open("practice/lesson-07/tamper-check.json"))["detected"],
     "stale_state_hash_rows_updated": stale_rows,
     "fresh_approval_rows_updated": fresh_rows,
     "duplicate_replay_rows_updated": replay_rows,
@@ -269,7 +271,7 @@ Inspect `practice/lesson-07/audit-verification.json` and confirm every invariant
 <details>
 <summary>Second-pass build spec (architecture note)</summary>
 
-In Lesson 9A, `control-plane` exposes `POST /approvals/{action_id}` using the exact atomic `UPDATE` above as `engine_writer`, while an offline verification job connects as `auditor_ro` (read-only `SELECT` on `audit_log`) to assert chain integrity continuously.
+In Lesson 9A an authenticated approver posts the reviewed `state_hash` and `version` to `/containment/actions/{action_id}/approve`. The controller locks the action, recomputes target state and checks both deadlines before applying the decision. The verification exercise above runs separately as `auditor_ro`.
 
 </details>
 

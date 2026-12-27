@@ -166,7 +166,7 @@ Verify `practice/lesson-06/budget-guardrails.json` records:
 <details>
 <summary>Second-pass build spec (architecture note)</summary>
 
-In Lesson 9A (`control-plane`), every budget check runs inside a PostgreSQL transaction using `SELECT ... FROM blast_budgets WHERE lane_id = $1 FOR UPDATE` so concurrent replicas can never race past `max_actions`. Lesson 11 extends this with `(lane_id, root_jti)` deduplication and caps `emergency` actions to `2_shed_scope` / `target_resource` throttle (never blind `4_hard_kill`).
+In Lesson 9A (`control-plane`), every budget check runs inside a PostgreSQL transaction using `SELECT ... FROM blast_budgets WHERE lane_id = $1 FOR UPDATE` so concurrent replicas can never race past `max_actions`. The live service also deduplicates charges for each target during the budget window. Emergency actions require approval, can only shed scopes and are capped at two per source zone within the shared lane budget.
 
 </details>
 

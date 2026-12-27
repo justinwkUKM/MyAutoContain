@@ -1,6 +1,6 @@
 # 9A. Local Enterprise-Pattern Mesh
 
-Advanced · Enterprise Deployment Track · Local Docker Compose (`<420 MB` RAM, `<10s` boot) · [MyAutoContain learning project](../README.md)
+Advanced · Enterprise Deployment Track · Local Docker Compose  · [MyAutoContain learning project](../README.md)
 
 **Goal** — Promote your Core Track Python modules into a live, multi-replica local microservice mesh with mTLS network isolation, cross-replica PostgreSQL `LISTEN/NOTIFY` revocation push, least-privilege database roles, an emergency kill switch, and a restart expiry sweep.
 
@@ -60,15 +60,15 @@ ls -la deployment/certs/
 **Check:** Verify that the generated `pep-gateway` leaf certificate embeds the expected SPIFFE URI SAN:
 
 ```bash
-openssl x509 -in deployment/certs/pep-gateway.crt -noout -subject -ext subjectAltName
+openssl x509 -in deployment/certs/pep-1.crt -noout -subject -ext subjectAltName
 ```
 
 **Expected output (similar to):**
 
 ```text
-subject=CN=pep-gateway.vela.internal
+subject=CN=pep-1, O=Vela Fulfillment
 X509v3 Subject Alternative Name:
-    URI:spiffe://vela.internal/ns/prod/sa/pep-gateway, DNS:pep-gateway, DNS:pep-1, DNS:pep-2
+    DNS:pep-1, DNS:pep-gateway, DNS:localhost, IP Address:127.0.0.1, URI:spiffe://vela.internal/ns/prod/sa/pep-gateway
 ```
 
 **Why this matters:** Every hop between `pep-gateway` and the internal backends authenticates *both* sides cryptographically using workload identity rather than trusting a shared network IP.
@@ -92,17 +92,17 @@ Now verify liveness (`/healthz`) and readiness (`/readyz`) across `control-plane
 
 ```bash
 for url in \
-  http://127.0.0.1:8080/readyz \
-  http://127.0.0.1:8081/readyz \
-  http://127.0.0.1:8082/readyz \
-  http://127.0.0.1:8083/readyz; do
+  https://127.0.0.1:8080/readyz \
+  https://127.0.0.1:8081/readyz \
+  https://127.0.0.1:8082/readyz \
+  https://127.0.0.1:8083/readyz; do
   echo "=== $url ==="
-  curl -fsS "$url" && echo
+  curl --cacert deployment/certs/ca.crt -fsS "$url" && echo
 done
 ```
 
 **Check:**
-- All services report `healthy` in `docker compose ps`, using `<420 MB` total RAM (`docker stats --no-stream`).
+- All eight services are running. Inspect the configured health checks with `docker compose -f deployment/docker-compose.yml ps`.
 - Every `/readyz` endpoint returns HTTP `200`. Remember the **Cold-Start Invariant**: if `postgres` is unreachable at boot, `pep-1` and `pep-2` must return `503` on `/readyz` rather than serving unverified traffic.
 
 ---
@@ -111,61 +111,67 @@ done
 
 Notice in [`deployment/docker-compose.yml`](../deployment/docker-compose.yml) that `svc-orders`, `svc-billing`, and `vault` sit exclusively on the `internal: true` backend network and publish **zero** host ports.
 
-**Predict:** What happens if a rogue container on the public edge network tries to reach `vault` directly without going through `pep-1` or `pep-2`?
-
-**Run:**
+**Predict** what happens when a gateway connects to the correct backend port but omits its client certificate.
 
 ```bash
-docker compose -f deployment/docker-compose.yml exec -T pep-1 \
-  python3 -c "import urllib.request; print(urllib.request.urlopen('http://vault:9000/healthz', timeout=2).status)" 2>&1 || true
+docker compose -f deployment/docker-compose.yml exec -T pep-1 python3 - <<'PY'
+import ssl, urllib.request
+ctx=ssl.create_default_context(cafile="/certs/ca.crt")
+try:
+    urllib.request.urlopen("https://vault:8080/healthz", context=ctx, timeout=3)
+except OSError as exc:
+    print("No client certificate", type(exc).__name__)
+else:
+    raise AssertionError("Backend accepted an unauthenticated connection")
+ctx.load_cert_chain("/certs/pep-1.crt","/certs/pep-1.key")
+assert urllib.request.urlopen("https://vault:8080/healthz",context=ctx,timeout=3).status==200
+PY
 ```
 
-**Check:** Expect either a connection refusal / TLS handshake error (if mTLS is enforced on `vault`) or a network isolation failure from any container not attached to the `internal` network. Backends are only reachable via the mTLS-authenticated PEP gateways.
-
----
+The second connection confirms that the backend is reachable. Each service sees only its own certificate bundle. The CA private key stays on the host.
 
 ## Step 4 · Trigger a live cross-replica CAEP revocation (`LISTEN/NOTIFY`)
 
-Now prove that a single revocation at `control-plane` immediately cancels a compromised `root_jti` across **both** `pep-1` and `pep-2` in `<2s` with `0` cache-lag hits—and blocks `token-issuer` from minting sibling tokens.
+Now prove that a single revocation at `control-plane` immediately cancels a compromised `root_jti` across **both** `pep-1` and `pep-2` at the one-second sample—and blocks `token-issuer` from minting sibling tokens.
 
 **Predict:**
 1. Mint a `staging-worker` root JWT-SVID from `token-issuer`, exchange it via `/token/exchange` to get a child token, and warm **both** `pep-1` and `pep-2` caches with a valid request.
 2. Quarantine the `root_jti` at `control-plane`.
 3. Immediately send requests with the cached child token to **both** `pep-1` and `pep-2`, and attempt a new `/token/exchange` at `token-issuer`.
-4. What HTTP status should all three return? *(403 / revoked — zero cache-lag hits and zero post-revocation sibling mints!)*
+4. What HTTP status should all three return? *(403 / revoked — the sample checks propagation without assuming that delivery is instantaneous.)*
 
 **Run:**
 
 ```bash
 # 1. Mint root token for staging-worker
-ROOT_RESP=$(curl -fsS -X POST http://127.0.0.1:8083/token/issue \
+ROOT_RESP=$(curl --cacert deployment/certs/ca.crt -fsS --cert deployment/certs/staging-worker.crt --key deployment/certs/staging-worker.key -X POST https://127.0.0.1:8083/token/mint \
   -H 'Content-Type: application/json' \
   -d '{"identity_id":"spiffe://vela.internal/ns/staging/sa/staging-worker","scopes":["orders:read"]}')
-ROOT_TOKEN=$(echo "$ROOT_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+ROOT_TOKEN=$(echo "$ROOT_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
 ROOT_JTI=$(echo "$ROOT_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['jti'])")
 
 # 2. Exchange for a child token (RFC 8693)
-CHILD_RESP=$(curl -fsS -X POST http://127.0.0.1:8083/token/exchange \
+CHILD_RESP=$(curl --cacert deployment/certs/ca.crt -fsS --cert deployment/certs/staging-worker.crt --key deployment/certs/staging-worker.key -X POST https://127.0.0.1:8083/token/exchange \
   -H 'Content-Type: application/json' \
-  -d "{\"subject_token\":\"$ROOT_TOKEN\",\"requested_scopes\":[\"orders:read\"]}")
-CHILD_TOKEN=$(echo "$CHILD_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+  -d "{\"subject_token\":\"$ROOT_TOKEN\",\"scopes\":[\"orders:read\"]}")
+CHILD_TOKEN=$(echo "$CHILD_RESP" | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
 
 # 3. Warm BOTH PEP caches
-curl -s -o /dev/null -w "pep-1 warm: %{http_code}\n" -H "Authorization: Bearer $CHILD_TOKEN" http://127.0.0.1:8081/svc-orders/items
-curl -s -o /dev/null -w "pep-2 warm: %{http_code}\n" -H "Authorization: Bearer $CHILD_TOKEN" http://127.0.0.1:8082/svc-orders/items
+curl --cacert deployment/certs/ca.crt -s -o /dev/null -w "pep-1 warm: %{http_code}\n" -H "Authorization: Bearer $CHILD_TOKEN" https://127.0.0.1:8081/svc-orders/orders/status
+curl --cacert deployment/certs/ca.crt -s -o /dev/null -w "pep-2 warm: %{http_code}\n" -H "Authorization: Bearer $CHILD_TOKEN" https://127.0.0.1:8082/svc-orders/orders/status
 
 # 4. Quarantine root_jti at control-plane (broadcasts NOTIFY caep_revocations)
-curl -fsS -X POST http://127.0.0.1:8080/contain \
+curl --cacert deployment/certs/ca.crt -fsS --cert deployment/certs/operator.crt --key deployment/certs/operator.key -X POST https://127.0.0.1:8080/containment/actions \
   -H 'Content-Type: application/json' \
   -d "{\"incident_id\":\"inc-9a-live\",\"target_type\":\"lineage\",\"target_id\":\"$ROOT_JTI\",\"rung\":\"3_quarantine_lineage\",\"budget_lane\":\"zone:staging\",\"ttl_seconds\":60}" | python3 -m json.tool
 
 # 5. Wait 1 second, then test BOTH replicas + token-issuer exchange guard
 sleep 1
-curl -s -o /dev/null -w "pep-1 after CAEP: %{http_code}\n" -H "Authorization: Bearer $CHILD_TOKEN" http://127.0.0.1:8081/svc-orders/items
-curl -s -o /dev/null -w "pep-2 after CAEP: %{http_code}\n" -H "Authorization: Bearer $CHILD_TOKEN" http://127.0.0.1:8082/svc-orders/items
-curl -s -o /dev/null -w "token-issuer sibling mint: %{http_code}\n" -X POST http://127.0.0.1:8083/token/exchange \
+curl --cacert deployment/certs/ca.crt -s -o /dev/null -w "pep-1 after CAEP: %{http_code}\n" -H "Authorization: Bearer $CHILD_TOKEN" https://127.0.0.1:8081/svc-orders/orders/status
+curl --cacert deployment/certs/ca.crt -s -o /dev/null -w "pep-2 after CAEP: %{http_code}\n" -H "Authorization: Bearer $CHILD_TOKEN" https://127.0.0.1:8082/svc-orders/orders/status
+curl --cacert deployment/certs/ca.crt -s -o /dev/null -w "token-issuer sibling mint: %{http_code}\n" --cert deployment/certs/staging-worker.crt --key deployment/certs/staging-worker.key -X POST https://127.0.0.1:8083/token/exchange \
   -H 'Content-Type: application/json' \
-  -d "{\"subject_token\":\"$ROOT_TOKEN\",\"requested_scopes\":[\"orders:read\"]}"
+  -d "{\"subject_token\":\"$ROOT_TOKEN\",\"scopes\":[\"orders:read\"]}"
 ```
 
 **Check:**
@@ -204,94 +210,32 @@ docker compose -f deployment/docker-compose.yml exec -T postgres \
 
 ---
 
-## Step 6 · Test `CONTAIN_KILL_SWITCH=1` and restart expiry sweep
+## Step 6 · Recovery and approval drill
 
-Every autonomous containment system needs a physical emergency stop and a clean recovery path after a control-plane crash.
-
-**Run (restart & downtime expiry sweep):**
-
-1. Create a short-TTL (`ttl_seconds=3`) containment action at `control-plane`.
-2. Stop `control-plane` for 5 seconds while the TTL expires during downtime.
-3. Restart `control-plane`. On startup, `control-plane` runs its transactional expiry sweep (`SELECT ... FOR UPDATE SKIP LOCKED` + `UPDATE ... RETURNING`), restores `token_lineages` if no other active action covers that `root_jti`, and logs one rollback entry per swept row via `append_audit_log(...)`.
+The [live regression suite](../tests/mesh_smoke.py) checks restart expiry while a scope restriction remains, stale approvals, identity-wide kills, both gateways, decoy replay, budget caps and a telemetry-driven circuit breaker. Use a **fresh disposable** mesh. The suite stops and starts the lab control plane and inserts synthetic telemetry.
 
 ```bash
-docker compose -f deployment/docker-compose.yml stop control-plane
-sleep 5
-docker compose -f deployment/docker-compose.yml start control-plane
-docker compose -f deployment/docker-compose.yml logs --tail=20 control-plane
-```
-
-**Run (`CONTAIN_KILL_SWITCH=1`):**
-
-```bash
-CONTAIN_KILL_SWITCH=1 docker compose -f deployment/docker-compose.yml up -d pep-1 pep-2 control-plane
-curl -fsS http://127.0.0.1:8080/healthz && echo
-# Restore normal enforcement when finished:
-CONTAIN_KILL_SWITCH=0 docker compose -f deployment/docker-compose.yml up -d pep-1 pep-2 control-plane
-```
-
-**Check:**
-- When `CONTAIN_KILL_SWITCH=1` is active, enforcement pauses cleanly (observe-only) and logs the kill-switch transition.
-- After `control-plane` restarts, expired containment actions transition to `status='expired'` and emit rollback entries in `audit_log`.
-
-<details>
-<summary>Optional Bonus: Run with real SPIRE Workload API (<code>--profile spire</code>)</summary>
-
-Outside the core pass criteria, [`deployment/docker-compose.yml`](../deployment/docker-compose.yml) includes an optional `spire` profile (`--profile spire`) that swaps static OpenSSL-generated leaf certs for live SPIRE Server + Agent X.509-SVID rotation. Start it with:
-
-```bash
-docker compose -f deployment/docker-compose.yml --profile spire up -d
-```
-
-Because SPIRE adds extra containers and boot time, keep the default OpenSSL CA profile for fast daily labs and CI.
-
-</details>
-
----
-
-## Step 7 · Mini-project: capture your live containment receipt
-
-Create `practice/lesson-09a/live-containment-receipt.json` summarizing your live run across all four checks:
-
-```bash
-mkdir -p practice/lesson-09a
-cat <<'JSON' > practice/lesson-09a/live-containment-receipt.json
-{
-  "lesson": "09a",
-  "replicas_evicted_under_2s": ["pep-1", "pep-2"],
-  "cache_lag_hits": 0,
-  "post_revocation_sibling_mints": 0,
-  "direct_backend_bypass_blocked": true,
-  "audit_log_direct_dml_denied": true,
-  "restart_expiry_sweep_verified": true,
-  "kill_switch_verified": true
-}
-JSON
-```
-
-**Pass criterion:**
-- Pivot quarantined across **both** `pep-1` and `pep-2` in `<2s` (`cache_lag_hits == 0`, `post_revocation_sibling_mints == 0`).
-- Direct backend bypass blocked by mTLS and `internal: true` network isolation.
-- PostgreSQL denies direct `INSERT`/`UPDATE`/`DELETE` on `audit_log` for `pep_reader` and `engine_writer`.
-- `control-plane` restart reloads active state and sweeps expired actions cleanly.
-
-When finished, shut down the mesh cleanly with:
-
-```bash
+# This removes the existing Lesson 9A lab containers and anonymous data volumes.
 make down-9a
+docker compose -f deployment/docker-compose.yml --profile decoy up -d --build --wait --wait-timeout 90
+mkdir -p practice/lesson-09a
+python3 tests/mesh_smoke.py > practice/lesson-09a/live-checks.txt
+cat practice/lesson-09a/live-checks.txt
 ```
 
----
+The operator proposes `4_hard_kill` with `target_type=identity` and a full SPIFFE URI. A separate certificate, `approver.crt`, submits the returned `state_hash` and `version` to `/containment/actions/{action_id}/approve`. The server derives both roles from certificates. The emergency lane accepts approval-gated scope shedding only.
 
-<details>
-<summary>Second-pass build spec (architecture & service contract)</summary>
+Set `CONTAIN_KILL_SWITCH=1` on the control plane. New proposals and approvals return `skipped`. Existing restrictions, token checks, expiry and explicit rollback remain in effect.
 
-- **Services:** `postgres:17-alpine`, `token-issuer`, `control-plane`, `pep-1`, `pep-2`, `svc-orders`, `svc-billing` (`critical_tier=true`), `vault`.
-- **Network:** Edge network for `pep-1`/`pep-2`/`control-plane`/`token-issuer`; `internal: true` backend network for `svc-orders`/`svc-billing`/`vault`.
-- **DB Roles (`deployment/init.sql`):** `pep_reader`, `engine_writer`, `auditor_ro`; `append_audit_log(...)` `SECURITY DEFINER` with `pg_advisory_xact_lock`.
-- **CAEP Push:** `NOTIFY caep_revocations` from `control-plane`, `LISTEN caep_revocations` in both PEP replicas.
+```bash
+CONTAIN_KILL_SWITCH=1 docker compose -f deployment/docker-compose.yml up -d --wait control-plane
+curl --cacert deployment/certs/ca.crt -fsS https://127.0.0.1:8080/healthz
+CONTAIN_KILL_SWITCH=0 docker compose -f deployment/docker-compose.yml up -d --wait control-plane
+```
 
-</details>
+## Mini-project
+
+Use the test output and audit rows to explain why rolling back a quarantine can leave a lineage degraded. Record observed results and any failing stage. When finished, remove the disposable mesh with `make down-9a`. The separate Lesson 1 database is unaffected.
 
 ---
 

@@ -47,7 +47,7 @@ jobs:
       - name: Syntax-check service Python files and shell scripts
         run: |
           python3 -m py_compile deployment/services/*.py
-          bash -n deployment/generate_certs.sh deployment/gcp/*.sh
+          for f in deployment/generate_certs.sh deployment/gcp/*.sh; do bash -n "$f"; done
 
       - name: Generate local mTLS certificates
         run: bash deployment/generate_certs.sh
@@ -56,21 +56,33 @@ jobs:
         run: docker compose -f deployment/docker-compose.yml config -q
 
       - name: Boot Lesson 9A HA mesh
-        run: docker compose -f deployment/docker-compose.yml up -d --build
+        run: docker compose -f deployment/docker-compose.yml --profile decoy up -d --build --wait --wait-timeout 90
 
-      - name: Wait for health checks and verify DB role immutability
-        run: |
-          for i in $(seq 1 30); do
-            if docker compose -f deployment/docker-compose.yml exec -T postgres pg_isready -U postgres >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-          docker compose -f deployment/docker-compose.yml exec -T postgres \
-            psql -U pep_reader -d myautocontain -c "INSERT INTO audit_log(actor,event_type,subject_id,payload,prev_hash,entry_hash) VALUES ('x','y','z','{}','0','1');" \
-            && { echo "ERROR: pep_reader was allowed to INSERT directly into audit_log"; exit 1; } \
-            || echo "OK: direct INSERT on audit_log denied for pep_reader"
+      - name: Exercise the two gateways, issuer, database, decoy and restart recovery
+        run: python3 tests/mesh_smoke.py
+
+      - name: Verify database outage behavior and cached revocations
+        run: python3 tests/mesh_chaos.py
+
+      - name: Print diagnostics on failure
+        if: failure()
+        run: docker compose -f deployment/docker-compose.yml --profile decoy logs --tail 50
 
       - name: Tear down Lesson 9A mesh
         if: always()
-        run: docker compose -f deployment/docker-compose.yml down -v --remove-orphans
+        run: docker compose -f deployment/docker-compose.yml --profile decoy down -v --remove-orphans
+
+  cloud-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.15.8"
+      - name: Validate both lab configurations with mocked providers
+        working-directory: deployment/gcp
+        run: |
+          terraform fmt -recursive -check
+          terraform init -backend=false -input=false
+          terraform validate
+          terraform test

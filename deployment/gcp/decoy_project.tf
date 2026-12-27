@@ -43,6 +43,8 @@ resource "google_cloud_run_v2_service" "decoy_vault" {
   location = var.region
   ingress  = "INGRESS_TRAFFIC_INTERNAL_ONLY"
 
+  deletion_protection = false
+  depends_on          = [google_secret_manager_secret_iam_member.runtime]
   template {
     service_account                  = google_service_account.decoy_vault[0].email
     max_instance_request_concurrency = 64
@@ -56,7 +58,7 @@ resource "google_cloud_run_v2_service" "decoy_vault" {
 
     containers {
       image   = var.container_image
-      command = ["python3", "backends.py"]
+      command = ["python3", "decoy_service.py"]
       env {
         name  = "SERVICE_NAME"
         value = "decoy-vault"
@@ -64,6 +66,18 @@ resource "google_cloud_run_v2_service" "decoy_vault" {
       env {
         name  = "CRITICAL_TIER"
         value = "false"
+      }
+      dynamic "env" {
+        for_each = toset(local.runtime_secrets["decoy"])
+        content {
+          name = env.value
+          value_source {
+            secret_key_ref {
+              secret  = google_secret_manager_secret.runtime[env.value].secret_id
+              version = google_secret_manager_secret_version.runtime[env.value].version
+            }
+          }
+        }
       }
       resources {
         limits = {

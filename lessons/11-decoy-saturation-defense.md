@@ -64,7 +64,7 @@ blocked_pivots = 0
 for ev in events:
     if not ev.get("novel_edge"):
         continue
-    lane = f"zone:{ev.get('source_zone', 'staging')}"
+    lane = ev["source_zone"]
     if ev.get("target_service") == "vault":
         lane = "zone:vault"
     if naive_counts.get(lane, 0) < max_actions:
@@ -103,9 +103,8 @@ FOR UPDATE;
 SELECT COUNT(*) AS already_counted
 FROM containment_actions
 WHERE budget_lane = 'zone:staging'
-  AND target_id = $root_jti
-  AND status = 'active'
-  AND created_at > now() - interval '300 seconds';
+  AND target_id = 'jti-demo-root-001'
+  AND charged_at > now() - interval '300 seconds';
 
 -- 3. Only increment current_actions if already_counted = 0!
 COMMIT;
@@ -150,7 +149,7 @@ for ev in events:
         continue
 
     src_zone = ev.get("source_zone", "staging")
-    lane = "zone:vault" if ev.get("target_service") == "vault" else f"zone:{src_zone}"
+    lane = "zone:vault" if ev.get("target_service") == "vault" else src_zone
     dedup_key = (lane, root)
     if dedup_key in seen_lane_root:
         continue

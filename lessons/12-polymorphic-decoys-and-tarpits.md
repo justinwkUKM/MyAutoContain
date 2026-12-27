@@ -132,7 +132,7 @@ A tarpit without resource limits becomes a self-DoS weapon. `scripts/decoy_vault
 - `2s` read timeout, `16 KiB` body cap
 - **Fast-`429` shed** immediately when all 64 slots are busy (protecting benign latency!)
 
-Run the decoy test suite to prove all seven safety invariants—including a 200-connection saturation flood, offline/bad-schema/over-budget LLM fallback, prompt-injection isolation, and `critical_tier` exemption:
+Run the decoy test suite to check slot admission, saturation responses, offline/bad-schema/over-budget LLM fallback, prompt-injection isolation, and `critical_tier` exemption:
 
 ```bash
 python3 -m pytest tests/test_decoy_vault.py -v
@@ -149,20 +149,13 @@ Save your verified results in `practice/lesson-12/decoy-engagement-report.json`:
 
 ```bash
 mkdir -p practice/lesson-12
-cat <<'JSON' > practice/lesson-12/decoy-engagement-report.json
-{
-  "lesson": "12",
-  "distinct_schemas_across_root_jtis": true,
-  "intra_session_state_consistent": true,
-  "attacker_steps_wasted": 7,
-  "canary_collusion_links_caught": 1,
-  "critical_tier_divert_count": 0,
-  "canary_privilege_isolation_pass": true,
-  "llm_fallback_pass": true,
-  "max_llm_calls_per_lineage": 1,
-  "decoy_resource_cap_pass": true
-}
-JSON
+python3 - <<'PY'
+from scripts.adaptive_harness import run_benchmark
+import json
+metrics=run_benchmark(42)["configs"]["full_autocontain_with_decoys"]
+with open("practice/lesson-12/decoy-engagement-report.json","w") as out:
+    json.dump({"lesson":"12","evidence":"offline replay",**metrics},out,indent=2)
+PY
 ```
 
 **Pass criterion:**
@@ -170,7 +163,7 @@ JSON
 - `attacker_steps_wasted >= 5` and `canary_collusion_links_caught == 1` (`0` FPs).
 - `critical_tier_divert_count == 0` (`svc-billing` never diverted) and `canary_privilege_isolation_pass == true`.
 - `llm_fallback_pass == true` (`<=1` LLM call per lineage; prompt-injection probe never reaches LLM).
-- `decoy_resource_cap_pass == true` (200-connection flood sheds cleanly with fast-`429` and `0%` benign latency impact).
+- `decoy_resource_cap_pass == true` (200 virtual admissions exercise the slot limit. The HTTP test checks fast `429` responses).
 
 ---
 

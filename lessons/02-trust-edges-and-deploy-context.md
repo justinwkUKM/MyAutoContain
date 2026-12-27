@@ -103,6 +103,16 @@ for d in deployments:
 with open("generated/identities.jsonl") as f:
     identities = {r["identity_id"]: r for r in map(json.loads, f)}
 
+baseline = defaultdict(set)
+with open("generated/access_events.jsonl") as f:
+    for event in map(json.loads,f):
+        if event["scenario"]=="normal_ops":
+            baseline[event["identity_id"]].add((event["target_service"],event["target_resource"]))
+for iid, identity in identities.items():
+    for target in identity["baseline_targets"]:
+        service,path = target.split(":",1)
+        baseline[iid].add((service,path))
+covered_errors = defaultdict(int)
 novel_by_identity = defaultdict(set)
 errors_by_identity = defaultdict(int)
 total_by_identity = defaultdict(int)
@@ -114,13 +124,16 @@ with open("generated/access_events.jsonl") as f:
         total_by_identity[iid] += 1
         if ev["status_code"] >= 500:
             errors_by_identity[iid] += 1
-        if ev["novel_edge"]:
+            if any(d["service"]==iid.split("/")[-1] and d["started_at"]<=ev["ts"]<=d["ended_at"]
+                   and ev["target_service"]+":"+ev["target_resource"] in d["expected_targets"] for d in deployments):
+                covered_errors[iid]+=1
+        if (ev["target_service"],ev["target_resource"]) not in baseline[iid]:
             novel_by_identity[iid].add((ev["target_service"], ev["target_resource"], ev["required_scope"]))
 
 print("\nTrust-Edge Summary (selected core workloads):")
 for iid in sorted(identities):
     if any(k in iid for k in ("svc-orders", "svc-billing", "staging-worker")):
-        print(f"  {iid}")
+        print(f"  {iid} deployment-covered errors={covered_errors[iid]}")
         print(f"    total={total_by_identity[iid]}  5xx={errors_by_identity[iid]}  novel_edges={len(novel_by_identity[iid])}")
         for edge in sorted(novel_by_identity[iid]):
             print(f"      NOVEL -> service={edge[0]} resource={edge[1]} scope={edge[2]}")
@@ -169,7 +182,7 @@ Create `practice/lesson-02/trust-graph-baseline.md` recording:
 <details>
 <summary>Second-pass build spec (architecture note)</summary>
 
-In Lesson 9A, `control-plane` caches `identities.baseline_targets` and `identities.allowed_scopes` alongside recent deployment windows. Every incoming request through `pep-gateway` logs `novel_edge = (target_resource NOT IN baseline_targets) OR (required_scope NOT IN allowed_scopes)` into `access_events` so the Policy Engine evaluates structural boundary crossings in real time.
+In Lesson 9A each gateway caches declared scope and target baselines and records request outcomes in `access_events`. Joining deployment windows is an offline analysis step.
 
 </details>
 

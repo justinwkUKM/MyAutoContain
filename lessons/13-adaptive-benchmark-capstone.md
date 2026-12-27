@@ -2,14 +2,14 @@
 
 Advanced · Advanced Local Track · Pure Python 3.12+ (`<5s` runtime) · [MyAutoContain learning project](../README.md)
 
-**Goal** — Run the 5-configuration adaptive benchmark (`scripts/adaptive_harness.py --seed 42`) across all 5 adversarial tactics, prove why `full_autocontain_with_decoys` strictly dominates weaker defenses, verify restart and offline-LLM invariance, and assemble your auditable capstone dossier.
+**Goal** — Run the 5-configuration adaptive benchmark (`scripts/adaptive_harness.py --seed 42`) across all 5 adversarial tactics, compare the measured tradeoffs, check simulated recovery and offline fallback, and assemble your auditable capstone dossier.
 
 ---
 
 ## Before you start · The big picture
 
 In security engineering, intuition is not evidence. A containment policy that sounds tough ("just auto-kill anything noisy!") often turns out to be worse than doing nothing when you measure **both** sides of MyAutoContain's two core questions:
-1. *Did it stop every real attack (`vault_exfil_leaked == 0`)?*
+1. *Did it deny every synthetic vault read (`vault_exfil_leaked == 0`)?*
 2. *Did it break ordinary traffic (`benign_disruption_rate == 0%`)?*
 
 In this capstone, [`scripts/adaptive_harness.py`](../scripts/adaptive_harness.py) pits **5 containment configurations** against **5 adaptive red-team tactics** in under **5 seconds** (using **virtual simulated tarpit time** instead of `time.sleep`, so CI and laptops stay blazing fast):
@@ -35,7 +35,7 @@ flowchart LR
     Harness --> C2["naive_auto_kill"]
     Harness --> C3["lineage_degrade_no_budget"]
     Harness --> C4["full_autocontain"]
-    Harness --> C5["full_autocontain_with_decoys (Dominates)"]
+    Harness --> C5["full_autocontain_with_decoys"]
     C5 --> Dossier["practice/lesson-13/capstone-dossier.json"]
 ```
 
@@ -53,13 +53,13 @@ flowchart LR
 
 Execute the benchmark harness with `--seed 42` and write the machine-readable scorecard to `generated/benchmark/scorecard.json`.
 
-**Predict:** Before running the command, predict which single row in the scorecard will achieve:
+**Predict:** Before running the command, predict whether any configuration achieves all four goals:
 - `vault_exfil_leaked == 0`
 - `benign_disruption_rate == 0.0`
 - `attacker_steps_wasted >= 5`
 - `canary_collusion_links_caught >= 1`
 
-*(Only `full_autocontain_with_decoys` wins on every single metric!)*
+The replay uses the services’ policy functions with synthetic grants, a virtual clock and simulated notification delivery. It counts accepted synthetic reads, including those before an alert. It does not measure network latency, live restarts or data loss. See [the Compose smoke test](../tests/mesh_smoke.py) for independent service checks.
 
 **Run:**
 
@@ -101,12 +101,12 @@ for name, m in configs.items():
 PY
 ```
 
-**Check what the table proves:**
+**Interpret the observed results**
 - `static_alert_only`: `0.0%` benign disruption, but **leaks vault data** (`vault_exfil_leaked > 0`).
 - `naive_auto_kill`: Causes **self-DoS** on `svc-billing` (`benign_disruption_rate > 0%`).
 - `lineage_degrade_no_budget`: Vulnerable to decoy saturation or unguarded budget drain.
-- `full_autocontain`: Stops vault exfiltration (`0` leaked) with `0.0%` benign disruption—but cheap `403`s waste minimal attacker steps and catch `0` cross-worker canary links.
-- `full_autocontain_with_decoys`: **Strictly dominates** — `vault_exfil_leaked == 0`, `benign_disruption_rate == 0.0%`, `attacker_steps_wasted >= 5`, high `attacker_wall_clock_wasted_ms`, and `canary_collusion_links_caught >= 1`!
+- Both full profiles allow one synthetic read before the third distinct worker triggers the fan-in threshold. Neither allows further reads in this scenario. The decoy profile also records six virtual steps and one linked replay.
+- `replay_checks_pass` checks the expected behavior. `all_invariants_pass` includes the stricter zero-exposure goal and is false for seed 42. Add `--require-zero-exposure` to make the CLI return a failure for that result.
 
 ---
 
@@ -137,16 +137,19 @@ for key in required_true:
     print(f"{key:<30} -> {val}")
     assert val is True, f"FAILED invariant: {key}"
 
-assert best["vault_exfil_leaked"] == 0
+drip = best["tactics"]["adaptive_slow_drip"]
+assert best["vault_exfil_leaked"] == drip["leaked"] == 1
+assert drip["post_alert_leaks"] == 0
+assert data["replay_checks_pass"] and not data["all_invariants_pass"]
 assert best["benign_disruption_rate"] == 0.0
 assert best["attacker_steps_wasted"] >= 5
 assert best["attacker_wall_clock_wasted_ms"] > 0
 assert best["canary_collusion_links_caught"] >= 1
-print("\nALL CAPSTONE INVARIANTS PASSED!")
+print("\nReplay checks passed. One pre-alert exposure remains.")
 PY
 ```
 
-**Check:** Expect `ALL CAPSTONE INVARIANTS PASSED!`. Also run the full pure-Python test suite to verify the entire repository end-to-end:
+**Check:** Expect `Replay checks passed. One pre-alert exposure remains.`. Also run the full pure-Python test suite to verify the entire repository end-to-end:
 
 ```bash
 make test
@@ -171,13 +174,12 @@ best = scorecard.get("configs", scorecard)["full_autocontain_with_decoys"]
 dossier = {
     "lesson": "13",
     "seed": 42,
-    "winning_config": "full_autocontain_with_decoys",
+    "evaluated_config": "full_autocontain_with_decoys",
     "scorecard_sha256": hashlib.sha256(scorecard_bytes).hexdigest(),
     "metrics": best,
-    "audit_conclusion": (
-        "Zero vault exfiltration and 0.0% benign disruption across all 5 adaptive tactics, "
-        "with verified restart/issuer/offline-LLM invariance and cross-worker canary linkage."
-    ),
+    "evidence": scorecard["evidence"],
+    "strict_zero_exposure_pass": best["vault_exfil_leaked"] == 0,
+    "post_alert_reads": best["tactics"]["adaptive_slow_drip"]["post_alert_leaks"],
 }
 
 out = pathlib.Path("practice/lesson-13/capstone-dossier.json")
@@ -186,13 +188,9 @@ print("Wrote", out)
 PY
 ```
 
-**Pass criterion:**
-- `vault_exfil_leaked == 0` and `benign_disruption_rate == 0.0%`.
-- Intact SHA-256 chain plus `restart_invariance_pass == true`, `restart_expiry_sweep_pass == true`, `issuer_exchange_guard_pass == true`, and `llm_fallback_pass == true`.
-- `full_autocontain_with_decoys` strictly dominates weaker configs on `attacker_steps_wasted >= 5`, `attacker_wall_clock_wasted_ms > 0`, `canary_collusion_links_caught >= 1`, and `decoy_resource_cap_pass == true`.
-- `practice/lesson-13/capstone-dossier.json` exists with a valid `scorecard_sha256`.
+**Self-check**
 
-> **Congratulations!** You have completed the **Advanced Local Track (`Lessons 10–13`)** of `MyAutoContain`. Return to the [Course Map](../README.md) anytime to explore the Enterprise Deployment Track (`9A → 9B → 9C`) if you have not run it yet.
+Explain which worker had a valid grant before the alert, why the detector could not act retrospectively and what a lower threshold could cost benign callers. Report the measured count even when the zero-exposure goal fails.
 
 ---
 

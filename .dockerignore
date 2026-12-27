@@ -1,0 +1,8 @@
+**
+!deployment/
+!deployment/services/
+!deployment/services/*.py
+!deployment/services/requirements.txt
+!deployment/services/Dockerfile
+!scripts/
+!scripts/decoy_vault.py

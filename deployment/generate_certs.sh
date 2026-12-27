@@ -7,7 +7,7 @@
 #   - <service>.key / <service>.crt : Leaf mTLS certs with SPIFFE URI SAN
 #                                     (URI:spiffe://vela.internal/...)
 #   - jwt_es256.key / jwt_es256.pub : P-256 ECDSA keypair for ES256 JWT-SVIDs
-#                                     and RFC 8417 CAEP SET signing
+#   - caep.key                   : Separate P-256 key for event signing
 #
 # Usage:
 #   ./deployment/generate_certs.sh          # generate if missing
@@ -41,9 +41,9 @@ if [[ ! -f "${CERT_DIR}/ca.crt" || ! -f "${CERT_DIR}/ca.key" ]]; then
         -out "${CERT_DIR}/ca.crt"
 fi
 
-# 2. ES256 keypair for JWT-SVIDs and CAEP SETs
+# 2. ES256 keypair for JWT-SVIDs
 if [[ ! -f "${CERT_DIR}/jwt_es256.key" || ! -f "${CERT_DIR}/jwt_es256.pub" ]]; then
-    echo "[certs] Generating ES256 (P-256) JWT-SVID / CAEP signing keypair..."
+    echo "[certs] Generating ES256 (P-256) JWT-SVID signing keypair..."
     openssl ecparam -name prime256v1 -genkey -noout -out "${CERT_DIR}/jwt_es256.key"
     openssl ec -in "${CERT_DIR}/jwt_es256.key" -pubout -out "${CERT_DIR}/jwt_es256.pub" 2>/dev/null
 fi
@@ -100,4 +100,27 @@ issue_leaf_cert "staging-worker" "spiffe://vela.internal/ns/staging/sa/staging-w
 chmod 600 "${CERT_DIR}"/*.key
 chmod 644 "${CERT_DIR}"/*.crt "${CERT_DIR}/jwt_es256.pub"
 
+
+issue_leaf_cert "operator" "spiffe://vela.internal/ns/ops/sa/operator" "DNS:operator"
+issue_leaf_cert "approver" "spiffe://vela.internal/ns/ops/sa/approver" "DNS:approver"
+issue_leaf_cert "agent-refund-bot" "spiffe://vela.internal/ns/prod/sa/agent-refund-bot" "DNS:agent-refund-bot"
+if [[ ! -f "${CERT_DIR}/caep.key" ]]; then
+    openssl ecparam -name prime256v1 -genkey -noout -out "${CERT_DIR}/caep.key"
+fi
+chmod 600 "${CERT_DIR}"/*.key
+# Restrict host traversal while allowing the non-root container UID to read
+# only its own projected files, including on native Linux bind mounts.
+install -d -m 700 "${CERT_DIR}/runtime"
+for svc in control-plane pep-1 pep-2 token-issuer svc-orders svc-billing vault decoy-vault; do
+    dst="${CERT_DIR}/runtime/${svc}"
+    install -d -m 755 "$dst"
+    for file in ca.crt "$svc.crt" "$svc.key"; do
+        install -m 444 "${CERT_DIR}/$file" "$dst/$file"
+    done
+    case "$svc" in
+        control-plane) install -m 444 "${CERT_DIR}/caep.key" "$dst/caep.key" ;;
+        token-issuer) install -m 444 "${CERT_DIR}/jwt_es256.key" "$dst/jwt_es256.key" ;;
+        pep-*) install -m 444 "${CERT_DIR}/jwt_es256.pub" "$dst/jwt_es256.pub" ;;
+    esac
+done
 echo "[certs] Done. Certificates written to ${CERT_DIR} (gitignored)."

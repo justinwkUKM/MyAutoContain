@@ -137,6 +137,8 @@ mesh.db_reachable = True
 mesh.kill_switch = True
 kill_switch_decision = mesh.control_plane_enforce("3_quarantine_lineage")
 
+with open("practice/lesson-08/matrix.json","w") as f:
+    json.dump({"checks":outage_checks,"switch":kill_switch_decision},f)
 print("Outage Matrix Checks:", json.dumps(outage_checks, indent=2))
 print("Kill Switch Decision:", kill_switch_decision)
 PY
@@ -230,11 +232,16 @@ with conn:
         cur.execute("SELECT status, effective_scopes FROM token_lineages WHERE jti = 'jti-l8-sweep-root'")
         final_status, final_scopes = cur.fetchone()
 
+matrix = json.load(open("practice/lesson-08/matrix.json"))
+checks = matrix["checks"]
+expected = {"row1_token_issuer_exchange":False,"row2_vault_write_or_novel":False,
+    "row3_billing_baseline_ok":True,"row3_billing_novel_blocked":False,
+    "row4_orders_baseline_read_ok":True,"row4_orders_novel_blocked":False}
 sim_log = {
-    "fail_mode_matrix_verified": True,
-    "cold_start_readyz_503": True,
-    "cached_revocations_preserved_during_outage": True,
-    "kill_switch_halts_enforcement": True,
+    "fail_mode_matrix_verified": all(checks[key][0]==value for key,value in expected.items()),
+    "cold_start_readyz_503": checks["cold_start_readyz_status"]==503,
+    "cached_revocations_preserved_during_outage": checks["cached_revocation_preserved"][0] is False,
+    "kill_switch_halts_enforcement": matrix["switch"]=="halted_by_kill_switch_observe_only",
     "restart_expiry_sweep": {
         "expired_actions_swept": [r[0] for r in swept],
         "restored_lineages": restored_roots,

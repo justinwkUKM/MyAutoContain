@@ -23,8 +23,8 @@ Inside **Vela Fulfillment** (`spiffe://vela.internal`), every service badge carr
 
 ```mermaid
 flowchart LR
-    R["Root Badge (depth=1)\njti = root_jti\nscope: orders:read"] --> C["Child Badge (depth=2)\nparent_jti = root_jti\nscope: orders:read, billing:read"]
-    C --> L["Leaf Badge (depth=3)\nparent_jti = child_jti\nscope: vault:read"]
+    R["Root Badge (depth=1)\njti = root_jti\nscope: orders:read"] --> C["Child Badge (depth=2)\nparent_jti = root_jti\nscope: orders:read"]
+    C --> L["Leaf Badge (depth=3)\nparent_jti = child_jti\nscope: orders:read"]
     L --> DB[("PostgreSQL 17\ntoken_lineages\nWITH RECURSIVE")]
 ```
 
@@ -83,6 +83,7 @@ python3 - <<'PY'
 import base64, json, time
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
 
 def b64u(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
@@ -91,12 +92,16 @@ def sign_es256(priv_key, payload: dict) -> str:
     header = {"alg": "ES256", "typ": "JWT", "kid": "vela-issuer-key-1"}
     signing_input = f"{b64u(json.dumps(header, separators=(',', ':')).encode())}.{b64u(json.dumps(payload, separators=(',', ':')).encode())}"
     sig = priv_key.sign(signing_input.encode(), ec.ECDSA(hashes.SHA256()))
-    return f"{signing_input}.{b64u(sig)}"
+    r, s = decode_dss_signature(sig)
+    return f"{signing_input}.{b64u(r.to_bytes(32, 'big') + s.to_bytes(32, 'big'))}"
 
 def verify_es256(pub_key, token: str) -> dict:
     h, p, s = token.split(".")
     pad = lambda x: x + "=" * (-len(x) % 4)
-    pub_key.verify(base64.urlsafe_b64decode(pad(s)), f"{h}.{p}".encode(), ec.ECDSA(hashes.SHA256()))
+    raw = base64.urlsafe_b64decode(pad(s))
+    assert len(raw) == 64
+    signature = encode_dss_signature(int.from_bytes(raw[:32],"big"),int.from_bytes(raw[32:],"big"))
+    pub_key.verify(signature, f"{h}.{p}".encode(), ec.ECDSA(hashes.SHA256()))
     return json.loads(base64.urlsafe_b64decode(pad(p)))
 
 priv = ec.generate_private_key(ec.SECP256R1())
@@ -106,6 +111,7 @@ now = int(time.time())
 # Hop 1: Root JWT-SVID
 root_payload = {
     "iss": "spiffe://vela.internal/issuer",
+    "aud": "spiffe://vela.internal/ns/prod/sa/pep-gateway",
     "sub": "spiffe://vela.internal/ns/staging/sa/staging-worker",
     "jti": "jti-demo-root-001",
     "root_jti": "jti-demo-root-001",
@@ -122,7 +128,7 @@ child_payload = {
     "parent_jti": "jti-demo-root-001",
     "depth": 2,
     "act": {"sub": "spiffe://vela.internal/ns/prod/sa/svc-orders"},
-    "scope": ["orders:read", "billing:read"],
+    "scope": ["orders:read"],
 }
 # Hop 3: RFC 8693 Token Exchange (leaf)
 leaf_payload = {
@@ -131,7 +137,7 @@ leaf_payload = {
     "parent_jti": "jti-demo-child-002",
     "depth": 3,
     "act": {"sub": "spiffe://vela.internal/ns/prod/sa/svc-billing"},
-    "scope": ["vault:read"],
+    "scope": ["orders:read"],
 }
 
 chain = []
@@ -153,7 +159,7 @@ PY
 
 ## Step 3 · Generate `seed=42` telemetry and load it into PostgreSQL
 
-Generate the deterministic synthetic dataset and import `identities.jsonl`, `token_lineages.jsonl`, and `access_events.jsonl` into your local PostgreSQL 17 database:
+The synthetic incident deliberately includes overprivileged descendants. The live issuer narrows scopes, so it will refuse those extra grants. Generate the deterministic synthetic dataset and import `identities.jsonl`, `token_lineages.jsonl`, and `access_events.jsonl` into your local PostgreSQL 17 database:
 
 ```bash
 python3 scripts/generate_telemetry.py --seed 42 --out-dir generated
@@ -209,11 +215,11 @@ Now ask PostgreSQL to start from a `depth = 3` leaf badge (from the `artex_burst
 docker exec -i myautocontain-db psql -U postgres -d myautocontain <<'SQL'
 WITH RECURSIVE lineage_walk AS (
     -- Anchor: pick one depth=3 leaf badge
-    SELECT jti, parent_jti, root_jti, identity_id, depth, issued_scopes, status
+    (SELECT jti, parent_jti, root_jti, identity_id, depth, issued_scopes, status
     FROM token_lineages
     WHERE depth = 3
     ORDER BY issued_at ASC
-    LIMIT 1
+    LIMIT 1)
 
     UNION ALL
 
@@ -267,7 +273,7 @@ Append your `WITH RECURSIVE` trace result to `practice/lesson-01/lineage-receipt
 <details>
 <summary>Second-pass build spec (architecture note)</summary>
 
-In Lesson 9A, `deployment/services/token_issuer.py` exposes `POST /token/issue` and `POST /token/exchange` backed by `token_lineages` in PostgreSQL. Every exchange validates the caller's ES256 signature, enforces `depth <= max_depth`, records `(jti, root_jti, parent_jti)` atomically, and checks whether `root_jti` is already quarantined before minting (covered in Lesson 5).
+In Lesson 9A the issuer exposes `POST /token/mint` and `POST /token/exchange`. Exchange validates the signed parent, matches the authenticated workload, narrows permissions and checks the recorded lineage inside a serialized transaction.
 
 </details>
 

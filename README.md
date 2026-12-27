@@ -15,6 +15,17 @@ In this hands-on learning project, you start with a five-minute paper puzzle and
 
 ---
 
+## Scope and verification
+
+This repository is a defensive teaching lab for disposable environments and synthetic traffic. The local mesh uses SPIFFE-style names, a lab CA, JWTs and a simplified token exchange API. It demonstrates individual controls and does not claim protocol certification or production readiness. An operator submits actions to the mesh. Detection and target fan-in are offline exercises.
+
+- [Shared policy code](deployment/services/policy.py) handles route permissions, scope changes, budget decisions and recovery in both the service stack and the replay.
+- [Lesson 9A](lessons/09a-local-enterprise-mesh.md) exercises authenticated issuance, approval, overlapping rollback, restart expiry and decoy replay on two live gateways. Start with a fresh database or reapply [the schema](deployment/init.sql) to an existing lab before upgrading. Drain old actions first. Keep local keys and database credentials inside the sandbox.
+- [Lesson 13](lessons/13-adaptive-benchmark-capstone.md) reports a deterministic offline replay. At seed 42, one authorized synthetic read succeeds before the fan-in alert. Both full profiles deny all further reads in that scenario. The strict zero-exposure check therefore fails. Use `--require-zero-exposure` to enforce that goal as the CLI exit status. Runtime is measured separately from the reproducible per-profile fingerprint.
+- [The GCP track](deployment/gcp/README.md) requires a separate billable sandbox. Check the deployed services with the included verifier before drawing conclusions from Terraform validation.
+
+---
+
 ## Start here · Your first decision in five minutes
 
 No installation needed. Inside **Vela Fulfillment** (`spiffe://vela.internal`), a 24/7 automated medical-supply fulfillment hub, every service carries a short-lived smart badge. During a **45-second window**, two internal services fire requests:
@@ -52,7 +63,7 @@ Throughout this course, imagine **Vela Fulfillment** as a physical 24/7 medical-
 - **Temporary Smart Badges** (Lessons 0–1): Instead of handing out permanent master brass keys, every worker receives a 15-minute cryptographic smart badge stamped with who minted it (`root_jti → parent_jti → jti`).
 - **Corridor Maps & Shift Schedules** (Lessons 2–3): Door readers know which rooms each badge normally enters and when scheduled maintenance happens—so a noisy delivery jam never looks like a break-in.
 - **Degrade-Before-Kill Airlocks** (Lesson 4): Before slamming a corridor shut, the building steps down privileges in order (`observe → shed_scope → quarantine_lineage → hard_kill`) and locks out automated kills on life-critical billing lanes.
-- **Live Door-Reader Cancel Bulletins** (Lesson 5): When a badge chain is compromised, a signed cancel bulletin (`CAEP`) pushes to every door reader *and* the badge-printing desk so no sibling badge can be printed mid-flight.
+- **Live Door-Reader Cancel Bulletins** (Lesson 5): When a badge chain is compromised, a signed bulletin triggers a policy refresh at each gateway. The issuer checks the same database inside its issuance transaction.
 - **Per-Corridor Fuse Boxes** (Lesson 6): Each zone has its own blast budget and error-rate circuit breaker so a bad detector cannot trip the whole facility.
 - **Tamper-Sealed Shift Logbook** (Lesson 7): Every security state change is hash-chained in PostgreSQL, and human approvals bind atomically to the exact badge state reviewed.
 - **Outage Airlock Rules** (Lesson 8): If the central database goes dark for more than 30 seconds, each corridor follows an explicit 4-row fail-mode matrix without ever un-revoking a quarantined badge.
@@ -72,7 +83,7 @@ flowchart LR
 ### Runtime progression & `main`-runs-everything contract
 
 - **`main` runs everything:** Every single lesson (`0`, `1–8`, `9A–9C`, and `10–13`) runs directly from `main` with zero mid-course branch switching or extra Git worktrees.
-- **Runtime progression:** Core (`Lessons 1–8`) and Advanced Local (`Lessons 10–13`) run as **in-process Python modules** (plus a standalone local Python `asyncio` `decoy-vault` server in Lesson 12) against **1 local PostgreSQL 17 container**—zero cloud billing and zero LLM API keys required. Lesson `9A` promotes those exact same modules into live HTTP/mTLS microservices.
+- **Runtime progression:** Core (`Lessons 1–8`) and Advanced Local (`Lessons 10–13`) run as **in-process Python modules** (plus a standalone local Python `asyncio` `decoy-vault` server in Lesson 12) against **1 local PostgreSQL 17 container**—zero cloud billing and zero LLM API keys required. Lesson `9A` runs the service implementations over HTTPS with mTLS between gateways and backends.
 - **Independent post-core tracks:** After [Lesson 8](lessons/08-bounded-containment-simulation.md), choose either **Enterprise Deployment (`9A → 9B → 9C`)** or **Advanced Local (`10 → 11 → 12 → 13`)** in any order. They are 100% independent.
 - **Consistent 4-part lesson cadence:** *What you need → Big Picture (analogy + Mermaid diagram) → Step-by-Step Tutorial (Predict → Run → Check) → Mini-Project (`practice/lesson-0N/`) & Self-Check* (plus collapsible Second-Pass Build Specs and collapsed `<details>` **Optional GCP Production Mapping** callouts in Lessons `1, 2, 4, 5, 7, 12`).
 
@@ -119,8 +130,7 @@ flowchart LR
 You only need **Python 3.12+** to generate the full synthetic dataset and run the fast pure-Python test suite (no Docker required for Quick Start; Docker is used starting in Lesson 1 for PostgreSQL 17):
 
 ```bash
-git clone <your-repo-url> MyAutoContain
-cd MyAutoContain
+# From the root of your MyAutoContain checkout
 
 # 1. Generate all 7 deterministic telemetry scenarios (stdlib-only, seed=42)
 python3 scripts/generate_telemetry.py --seed 42 --out-dir generated
@@ -141,7 +151,7 @@ pytest
 
 ## Standards alignment & Google Cloud enterprise add-ons
 
-Every control in `MyAutoContain` maps directly to modern 2025–2027 identity and autonomous-defense standards:
+The course uses these standards and frameworks as teaching references.
 
 - **SPIFFE / SPIRE** (`spiffe.io`) — Cryptographic workload identities (`spiffe://vela.internal/...`) and short-lived X.509/JWT-SVIDs.
 - **OAuth 2.0 Token Exchange (RFC 8693)** — Narrowly scoped downstream delegation creating an auditable `root_jti → parent_jti → jti` lineage.
@@ -151,7 +161,7 @@ Every control in `MyAutoContain` maps directly to modern 2025–2027 identity an
 
 ### Google Cloud (GCP) enterprise add-ons
 
-Core (`1–8`) and Advanced Local (`10–13`) are 100% free and laptop-first. When you want to see how each concept maps to production cloud infrastructure, open the collapsed **"Optional GCP Production Mapping"** callouts in Lessons `1, 2, 4, 5, 7, 12` or run the dedicated hands-on labs in [Lesson 9B](lessons/09b-gcp-independent-containment.md) and [Lesson 9C](lessons/09c-enterprise-hardening-and-chaos.md). The GCP labs use Cloud Run with Direct VPC Egress (`$0` idle), Cloud SQL Postgres 17 (`db-f1-micro` with IAM DB Auth), Secret Manager, Software KMS, and explicit `$5` billing budget guardrails (estimated **~$0.25–$0.50** per 4-hour ephemeral session, with one-command `make gcp-destroy`).
+Core (`1–8`) and Advanced Local (`10–13`) are 100% free and laptop-first. When you want to see how each concept maps to production cloud infrastructure, open the collapsed **"Optional GCP Production Mapping"** callouts in Lessons `1, 2, 4, 5, 7, 12` or run the dedicated hands-on labs in [Lesson 9B](lessons/09b-gcp-independent-containment.md) and [Lesson 9C](lessons/09c-enterprise-hardening-and-chaos.md). The GCP labs use Cloud Run, Cloud SQL, Secret Manager and KMS. A billing alert is optional and does not limit spending. Follow the cleanup checklist in the deployment guide.
 
 ---
 

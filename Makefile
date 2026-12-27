@@ -27,10 +27,10 @@ check-links:
 
 up-9a:
 	bash deployment/generate_certs.sh
-	docker compose -f deployment/docker-compose.yml up -d --build
+	docker compose -f deployment/docker-compose.yml up -d --build --wait --wait-timeout 90
 
 down-9a:
-	docker compose -f deployment/docker-compose.yml down -v --remove-orphans
+	docker compose -f deployment/docker-compose.yml --profile decoy down -v --remove-orphans
 
 gcp-destroy:
 	bash deployment/gcp/destroy.sh

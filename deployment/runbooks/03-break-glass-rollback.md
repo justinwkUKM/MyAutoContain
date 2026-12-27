@@ -15,11 +15,11 @@ Use only when automated containment is suspected of degrading production traffic
   ```
 - **Google Cloud Run (9B/9C):**
   ```bash
-  gcloud run services update vela-pep-gateway \
+  gcloud run services update vela-control-plane \
       --region=us-central1 \
       --update-env-vars=CONTAIN_KILL_SWITCH=1
   ```
-- **Effect:** `control-plane` skips new automated enforcement (logging `kill_switch_bypass` via `append_audit_log`) and `pep-gateway` permits valid SVIDs while tagging `decision = 'allow_kill_switch'` in `access_events`.
+- **Effect:** `control-plane` skips new automated enforcement (logging `kill_switch_bypass` via `append_audit_log`) and approvals. Gateways keep checking scopes and cached revocations. Explicit rollback and expiry continue.
 - **Mandatory Follow-Up:** Clear `CONTAIN_KILL_SWITCH=0` once the offending policy is rolled back.
 
 ---
@@ -29,18 +29,18 @@ Use only when automated containment is suspected of degrading production traffic
 Roll back a single `action_id` without disabling containment globally:
 
 ```bash
-curl -k -X POST https://127.0.0.1:8080/containment/actions/<ACTION_ID>/rollback \
+curl --cacert deployment/certs/ca.crt --cert deployment/certs/operator.crt --key deployment/certs/operator.key -fsS -X POST "https://127.0.0.1:8080/containment/actions/${ACTION_ID:?Set ACTION_ID}/rollback" \
     -H "Content-Type: application/json" \
-    -d '{"actor":"oncall-sre"}'
+    -d '{}'
 ```
 
-`control-plane` marks the action `rolled_back`, restores `token_lineages` ONLY if no other active action covers that `root_jti`, logs `containment_rolled_back` via `append_audit_log(...)`, and broadcasts `NOTIFY caep_revocations` to all PEP replicas.
+`control-plane` marks the action `rolled_back`, recomputes the restrictions from every remaining action, logs `containment_rolled_back` via `append_audit_log(...)`, and broadcasts `NOTIFY caep_revocations` to all PEP replicas.
 
 ---
 
 ## 3. Time-Bounded Signed Break-Glass Override
 
-For high-sensitivity overrides (Lesson 9C), sign a short-lived break-glass ticket (`ttl_seconds <= 900`) with either the local OpenSSL key (`deployment/certs/jwt_es256.key`) or Cloud KMS (`vela-break-glass-es256`):
+For high-sensitivity overrides (Lesson 9C), sign a short-lived break-glass ticket (`ttl_seconds <= 900`) with either a dedicated incident commander key or Cloud KMS (`vela-break-glass-es256`):
 
 ```bash
 # Google Cloud KMS asymmetricSign example (EC_SIGN_P256_SHA256)
@@ -54,7 +54,7 @@ gcloud kms asymmetric-sign \
     --signature-file=break_glass_request.sig
 ```
 
-Record the override in `audit_log` via `append_audit_log('break-glass-sre', 'break_glass_override', '<subject_id>', '<json_payload>')` and verify it auto-expires after its TTL.
+This signing exercise is independent of the control-plane API. The API does not process KMS tickets. Review the authenticated rollback event in the audit log.
 
 ---
 
@@ -65,7 +65,7 @@ If a bad container image or policy config was deployed to Cloud Run, shift 100% 
 ```bash
 gcloud run services update-traffic vela-pep-gateway \
     --region=us-central1 \
-    --to-revisions=<LAST_KNOWN_GOOD_REVISION>=100
+    --to-revisions="${KNOWN_GOOD_REVISION:?Set KNOWN_GOOD_REVISION}=100"
 ```
 
 Confirm `svc-billing`'s active revision ID was never disturbed during the incident.
