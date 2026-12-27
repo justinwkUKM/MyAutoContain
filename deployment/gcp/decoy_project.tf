@@ -80,6 +80,7 @@ resource "google_cloud_run_v2_service" "decoy_vault" {
         }
       }
       resources {
+        cpu_idle = true
         limits = {
           cpu    = "1"
           memory = "256Mi"

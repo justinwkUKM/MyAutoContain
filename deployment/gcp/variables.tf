@@ -25,7 +25,13 @@ variable "admin_principal" {
 }
 
 variable "billing_account_id" {
-  description = "Optional GCP Billing Account ID to attach a $5 lab budget alert."
+  description = "Optional GCP Billing Account ID to attach a 5-unit lab budget alert."
+  type        = string
+  default     = ""
+}
+
+variable "billing_currency_code" {
+  description = "Optional ISO-4217 currency code for the billing budget (empty = billing account's native currency)."
   type        = string
   default     = ""
 }

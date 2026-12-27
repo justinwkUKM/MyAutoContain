@@ -15,7 +15,7 @@ import psycopg
 from aiohttp import web
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from policy import AUDIENCE, ISSUER, exchange_allowed
+from policy import AUDIENCE, ISSUER, KILL, QUARANTINE, SHED, Rule, exchange_allowed, reconcile
 from runtime import authenticated, connect, serialize
 from tokens import verify
 
@@ -42,7 +42,17 @@ async def healthz(request):
             with connect(DATABASE_URL) as conn:
                 conn.execute("SELECT 1 FROM token_lineages LIMIT 1")
         except psycopg.Error:
-            raise web.HTTPServiceUnavailable()
+            return web.json_response(
+                {
+                    "status": "unready",
+                    "service": "token-issuer",
+                    "db_healthy": False,
+                },
+                status=503,
+            )
+        return web.json_response(
+            {"status": "ready", "service": "token-issuer", "db_healthy": True}
+        )
     return web.json_response({"status": "ok", "service": "token-issuer"})
 
 
@@ -92,18 +102,56 @@ def issue(identity, body, exchange):
                 raise web.HTTPForbidden(text="identity_mismatch")
             parent, root = claims["jti"], claims["root_jti"]
             record = cur.execute(
-                """SELECT status,effective_scopes,depth FROM token_lineages
+                """SELECT status,effective_scopes,depth,issued_scopes,prior_status,prior_scopes
+                FROM token_lineages
                 WHERE jti=%s AND root_jti=%s AND identity_id=%s AND expires_at>clock_timestamp()
                 FOR UPDATE""",
                 (parent, root, identity),
             ).fetchone()
-            if not record or not exchange_allowed(record[0]):
+            if not record:
                 cur.execute(
                     "SELECT append_audit_log(%s,'exchange_blocked_lineage_revoked',%s,'{}')",
                     (identity, root),
                 )
                 return {"error": "lineage_quarantined_or_revoked"}, 403
-            allowed.intersection_update(record[1], claims["scopes"])
+            active_rows = cur.execute(
+                """SELECT rung, shed_scopes, mode, EXTRACT(EPOCH FROM expires_at)
+                FROM containment_actions
+                WHERE status IN ('active','human_approved')
+                  AND (expires_at IS NULL OR expires_at>clock_timestamp())
+                  AND ((target_type='identity' AND target_id=%s)
+                    OR (target_type='lineage' AND target_id=%s))""",
+                (identity, root),
+            ).fetchall()
+            prior = record[4] or record[0]
+            base_scopes = sorted(
+                set(record[5] if record[5] is not None else record[1]) & set(record[3])
+            )
+            rules = [
+                Rule(
+                    r[0],
+                    tuple(r[1] or ()),
+                    r[2],
+                    float(r[3]) if r[3] is not None else float("inf"),
+                )
+                for r in active_rows
+            ]
+            if prior != "active":
+                rules.append(
+                    Rule(
+                        {"quarantined": QUARANTINE, "revoked": KILL, "degraded": SHED}[
+                            prior
+                        ]
+                    )
+                )
+            eff_status, eff_scopes = reconcile(base_scopes, rules, time.time())
+            if not exchange_allowed(eff_status):
+                cur.execute(
+                    "SELECT append_audit_log(%s,'exchange_blocked_lineage_revoked',%s,'{}')",
+                    (identity, root),
+                )
+                return {"error": "lineage_quarantined_or_revoked"}, 403
+            allowed.intersection_update(eff_scopes, claims["scopes"])
             exp = min(exp, claims["exp"])
             depth = record[2] + 1
         blocked = cur.execute(

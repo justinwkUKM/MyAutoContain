@@ -112,20 +112,21 @@ for res in sorted(observed_ids):
 PY
 ```
 
-**Expected output (similar to):**
+**Expected output (`seed=42`):**
 
 ```text
 TARGET RESOURCE                        BASELINE OBSERVED  NOVEL_IDS FAN_IN_ALERT
-/orders/items                                 2        2          0 False
-/vault/rotate                                 1        1          0 False
-/vault/secrets/customer-export                0       50         35 True
+/billing/charge                               1        1          0 False
+/orders/list                                  1        1          0 False
+/vault/rotate/billing-signing-key             1        1          0 False
+/vault/secrets/customer-export                0       50         25 True
 ```
 
-*(Exact `NOVEL_IDS` count depends on the deterministic `seed=42` split, while `OBSERVED` catches all 50 distinct identities—both novel-edge and allowed-scope probes.)*
+*(On `seed=42`, `NOVEL_IDS` is `25`—the 25 odd-numbered workers lacking `vault:export_read`—while `OBSERVED` catches all `50` distinct identities, including the `25` even-numbered allowed-scope probes.)*
 
 **Why this matters:**
-- `/vault/rotate` (`svc-billing → vault` scheduled rotation) has `BASELINE = 1` and `OBSERVED = 1` → **`0` false positives**.
-- `/vault/secrets/customer-export` jumps from baseline `0` (or `1`) to `50` distinct identities → **immediate fan-in alert** even though no single worker tripped a per-identity threshold.
+- `/vault/rotate/billing-signing-key` (`svc-billing → vault` scheduled rotation) has `BASELINE = 1` and `OBSERVED = 1` → **`0` false positives**.
+- `/vault/secrets/customer-export` jumps from baseline `0` to `50` distinct identities (`25` novel-edge + `25` allowed-scope) → **immediate fan-in alert** even though no single worker tripped a per-identity threshold.
 
 ---
 

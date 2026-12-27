@@ -16,7 +16,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CERT_DIR="${SCRIPT_DIR}/certs"
+CERT_DIR="${CERT_DIR:-${SCRIPT_DIR}/certs}"
 FORCE="${1:-}"
 
 if ! command -v openssl >/dev/null 2>&1; then
@@ -79,8 +79,10 @@ issue_leaf_cert() {
     echo "[certs] Issuing mTLS leaf cert for ${name} (${spiffe_uri})..."
     local ext_file="${CERT_DIR}/${name}.ext"
     cat > "${ext_file}" <<EOF
-basicConstraints=CA:FALSE
-keyUsage=digitalSignature,keyEncipherment
+basicConstraints=critical,CA:FALSE
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid,issuer
+keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth,clientAuth
 subjectAltName=${dns_sans},URI:${spiffe_uri}
 EOF

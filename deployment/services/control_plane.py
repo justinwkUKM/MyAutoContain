@@ -151,7 +151,7 @@ def fingerprint(cur, identity, typ, target):
 def reconcile_identity(cur, identity, now, change):
     cur.execute(
         """SELECT * FROM containment_actions WHERE status IN ('active','human_approved')
-        AND expires_at > %s AND ((target_type='identity' AND target_id=%s)
+        AND (expires_at IS NULL OR expires_at > %s) AND ((target_type='identity' AND target_id=%s)
         OR (target_type='lineage' AND target_id IN
           (SELECT root_jti FROM token_lineages WHERE identity_id=%s)))""",
         (now, identity, identity),
@@ -581,13 +581,20 @@ async def readyz(_request: web.Request) -> web.Response:
             {
                 "status": "ready",
                 "service": "control-plane",
+                "db_healthy": True,
                 "kill_switch": kill_switch_enabled(),
             }
         )
     except Exception as exc:
         logger.error("Control-plane readiness DB check failed: %s", exc)
         return web.json_response(
-            {"status": "unready", "error": "db_unreachable"}, status=503
+            {
+                "status": "unready",
+                "service": "control-plane",
+                "db_healthy": False,
+                "error": "db_unreachable",
+            },
+            status=503,
         )
 
 

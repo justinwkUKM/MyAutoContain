@@ -28,13 +28,17 @@ terraform {
 }
 
 provider "google" {
-  project = var.project_id
-  region  = var.region
+  project               = var.project_id
+  region                = var.region
+  user_project_override = true
+  billing_project       = var.project_id
 }
 
 provider "google-beta" {
-  project = var.project_id
-  region  = var.region
+  project               = var.project_id
+  region                = var.region
+  user_project_override = true
+  billing_project       = var.project_id
 }
 
 # -----------------------------------------------------------------------------
@@ -209,7 +213,8 @@ resource "google_cloud_run_v2_service" "svc_orders" {
         value = "false"
       }
       resources {
-        limits = { cpu = "1", memory = "256Mi" }
+        cpu_idle = true
+        limits   = { cpu = "1", memory = "256Mi" }
       }
     }
   }
@@ -239,7 +244,8 @@ resource "google_cloud_run_v2_service" "svc_billing" {
         value = "true"
       }
       resources {
-        limits = { cpu = "1", memory = "256Mi" }
+        cpu_idle = true
+        limits   = { cpu = "1", memory = "256Mi" }
       }
     }
   }
@@ -322,7 +328,8 @@ resource "google_cloud_run_v2_service" "control_plane" {
         value = jsonencode({ for role, account in google_service_account.client : account.unique_id => local.clients[role] if role != "worker" })
       }
       resources {
-        limits = { cpu = "1", memory = "256Mi" }
+        cpu_idle = true
+        limits   = { cpu = "1", memory = "256Mi" }
       }
     }
   }
@@ -390,7 +397,8 @@ resource "google_cloud_run_v2_service" "issuer" {
         value = jsonencode({ for role, account in google_service_account.client : account.unique_id => local.clients[role] if role == "worker" })
       }
       resources {
-        limits = { cpu = "1", memory = "256Mi" }
+        cpu_idle = true
+        limits   = { cpu = "1", memory = "256Mi" }
       }
     }
   }
@@ -470,7 +478,8 @@ resource "google_cloud_run_v2_service" "pep_gateway" {
         value = try(google_cloud_run_v2_service.decoy_vault[0].uri, "")
       }
       resources {
-        limits = { cpu = "1", memory = "256Mi" }
+        cpu_idle = true
+        limits   = { cpu = "1", memory = "256Mi" }
       }
     }
   }
@@ -538,7 +547,7 @@ resource "google_billing_budget" "lab_cost_guardrail" {
 
   amount {
     specified_amount {
-      currency_code = "USD"
+      currency_code = var.billing_currency_code != "" ? var.billing_currency_code : null
       units         = "5"
     }
   }

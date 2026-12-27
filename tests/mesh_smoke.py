@@ -231,6 +231,9 @@ def run():
     both(agent_token, 403, "/svc-billing/billing/refunds")
     subprocess.run(COMPOSE + ["stop", CP], check=True)
     time.sleep(2.1)
+    # Expiry must take effect at both PEPs even while control-plane is stopped
+    both(agent_token, 200, "/svc-billing/billing/refunds")
+    both(agent_token, 403, VAULT)
     subprocess.run(COMPOSE + ["start", CP], check=True)
     URL[CP] = (
         "https://"

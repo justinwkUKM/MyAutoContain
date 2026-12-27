@@ -30,6 +30,10 @@ run "sandbox" {
     condition     = !contains(local.runtime_secrets.gateway, "JWT_PRIVATE_PEM") && !contains(local.runtime_secrets.decoy, "JWT_PRIVATE_PEM")
     error_message = "Only the issuer should see the private token signing key."
   }
+  assert {
+    condition     = google_cloud_run_v2_service.pep_gateway.template[0].containers[0].resources[0].cpu_idle && google_cloud_run_v2_service.decoy_vault[0].template[0].containers[0].resources[0].cpu_idle
+    error_message = "256Mi Cloud Run services must set cpu_idle = true (request-based CPU allocation)."
+  }
 }
 run "without_decoy" {
   command = plan

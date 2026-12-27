@@ -33,6 +33,7 @@ cp "$SCRIPT_DIR/../../scripts/decoy_vault.py" "$BUILD_DIR/scripts/"
 echo "[gcp-deploy] Enabling required GCP APIs in ${PROJECT_ID}..."
 gcloud services enable \
     cloudbuild.googleapis.com \
+    cloudresourcemanager.googleapis.com \
     iamcredentials.googleapis.com \
     billingbudgets.googleapis.com \
     run.googleapis.com \
@@ -49,18 +50,29 @@ gcloud services enable \
 REPO_NAME="vela-autocontain"
 IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/vela-services:lab-$(date +%s)"
 
-if ! gcloud artifacts repositories describe "${REPO_NAME}" --location="${REGION}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+if ! gcloud artifacts repositories describe "${REPO_NAME}" --location="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
     echo "[gcp-deploy] Creating Artifact Registry repository ${REPO_NAME}..."
     gcloud artifacts repositories create "${REPO_NAME}" \
         --repository-format=docker \
         --location="${REGION}" \
-        --project="${PROJECT_ID}"
+        --project="${PROJECT_ID}" \
+        --quiet
 fi
 
 echo "[gcp-deploy] Building & pushing container image via Cloud Build..."
-gcloud builds submit "$BUILD_DIR" \
-    --tag="${IMAGE_URI}" \
-    --project="${PROJECT_ID}"
+for attempt in 1 2 3; do
+    if gcloud builds submit "$BUILD_DIR" \
+        --tag="${IMAGE_URI}" \
+        --project="${PROJECT_ID}"; then
+        break
+    fi
+    if [[ "${attempt}" -eq 3 ]]; then
+        echo "[gcp-deploy] Cloud Build failed after 3 attempts." >&2
+        exit 1
+    fi
+    echo "[gcp-deploy] Cloud Build API may still be propagating; retrying in 15s (attempt ${attempt}/3)..." >&2
+    sleep 15
+done
 
 echo "[gcp-deploy] Applying Terraform stack..."
 cd "${SCRIPT_DIR}"

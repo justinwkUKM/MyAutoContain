@@ -33,7 +33,7 @@ import aiohttp
 import psycopg
 from aiohttp import web
 from cryptography.hazmat.primitives import serialization
-from policy import authorize, decide_scope
+from policy import KILL, QUARANTINE, Rule, authorize, decide_scope, reconcile
 from runtime import CLOUD, connect
 from tokens import verify
 
@@ -85,6 +85,19 @@ PUBLIC_KEY = serialization.load_pem_public_key(
 _refresh_lock = asyncio.Lock()
 
 
+@dataclass(frozen=True)
+class ActiveAction:
+    """Active containment action with explicit UTC epoch expiry."""
+
+    target_type: str
+    target_id: str
+    rung: str
+    mode: str
+    shed_scopes: tuple[str, ...]
+    incident_id: str
+    expires_at: float
+
+
 @dataclass
 class PolicySnapshot:
     """Last-known-good in-memory snapshot for outage continuity & fast PEP checks."""
@@ -94,18 +107,85 @@ class PolicySnapshot:
     last_refresh_ts: float = 0.0
     baseline_targets: dict[str, set[str]] = field(default_factory=dict)
     critical_identities: set[str] = field(default_factory=set)
-    revoked_root_jtis: set[str] = field(default_factory=set)
-    degraded_effective_scopes: dict[str, set[str]] = field(default_factory=dict)
-    decoy_divert_root_jtis: dict[str, str] = field(default_factory=dict)
-    killed_identities: set[str] = field(default_factory=set)
+    base_revoked_root_jtis: set[str] = field(default_factory=set)
+    base_degraded_scopes: dict[str, set[str]] = field(default_factory=dict)
+    lineage_actions: dict[str, list[ActiveAction]] = field(default_factory=dict)
+    identity_actions: dict[str, list[ActiveAction]] = field(default_factory=dict)
     zones: dict[str, str] = field(default_factory=dict)
     grants: dict[str, set[str]] = field(default_factory=dict)
-    active_canary_hashes: dict[str, str] = field(
+    active_canary_hashes: dict[str, tuple[str, float | None]] = field(
         default_factory=dict
-    )  # hmac_hash -> root_jti
+    )  # hmac_hash -> (root_jti, expires_at_epoch)
+
+    def active_revoked_count(self, now: float | None = None) -> int:
+        ts = time.time() if now is None else now
+        revoked = set(self.base_revoked_root_jtis)
+        for root_jti, actions in self.lineage_actions.items():
+            if any(
+                a.expires_at > ts and a.rung in {QUARANTINE, KILL}
+                for a in actions
+            ):
+                revoked.add(root_jti)
+        return len(revoked)
 
 
 SNAPSHOT = PolicySnapshot()
+
+
+def evaluate_snapshot(
+    snapshot: PolicySnapshot,
+    *,
+    identity_id: str,
+    root_jti: str,
+    jti: str,
+    token_scopes: set[str],
+    now: float | None = None,
+) -> tuple[str, set[str], str | None]:
+    """Compute (status, effective_scopes, decoy_incident_id) at UTC epoch `now`.
+
+    Evaluates containment action TTLs directly against current UTC time so
+    expired actions stop enforcing immediately even if the control plane is
+    stopped or its background sweeper has not run.
+    """
+    ts = time.time() if now is None else now
+    effective = token_scopes & snapshot.grants.get(identity_id, set())
+    if jti in snapshot.base_degraded_scopes:
+        effective &= snapshot.base_degraded_scopes[jti]
+
+    rules: list[Rule] = []
+    if root_jti in snapshot.base_revoked_root_jtis:
+        rules.append(Rule(QUARANTINE))
+
+    active_actions = [
+        action
+        for action in (
+            snapshot.identity_actions.get(identity_id, [])
+            + snapshot.lineage_actions.get(root_jti, [])
+        )
+        if action.expires_at > ts
+    ]
+
+    divert_incident: str | None = None
+    enforced_quarantine = False
+    for action in active_actions:
+        rules.append(
+            Rule(
+                action.rung,
+                action.shed_scopes,
+                action.mode,
+                action.expires_at,
+            )
+        )
+        if action.target_type == "lineage" and action.rung in {QUARANTINE, KILL}:
+            if action.mode == "decoy_divert" and action.rung == QUARANTINE:
+                divert_incident = action.incident_id
+            else:
+                enforced_quarantine = True
+    if enforced_quarantine:
+        divert_incident = None
+
+    status, reconciled_scopes = reconcile(effective, rules, ts)
+    return status, set(reconciled_scopes), divert_incident
 
 
 def _refresh_snapshot_sync() -> PolicySnapshot:
@@ -127,56 +207,80 @@ def _refresh_snapshot_sync() -> PolicySnapshot:
                 if crit:
                     criticals.add(ident_id)
 
+            # Read only pre-existing (unmanaged) lineage restrictions. Managed
+            # containment restrictions are evaluated from unexpired
+            # containment_actions below so expiry never depends on the control
+            # plane sweeper.
             cur.execute(
                 """
-                SELECT root_jti, status, effective_scopes, jti
+                SELECT root_jti,
+                       COALESCE(prior_status, status) AS base_status,
+                       COALESCE(prior_scopes, effective_scopes) AS base_scopes,
+                       jti
                 FROM token_lineages
-                WHERE status IN ('degraded', 'quarantined', 'revoked')
+                WHERE COALESCE(prior_status, status) IN ('degraded', 'quarantined', 'revoked')
                 """
             )
-            revoked: set[str] = set()
-            degraded: dict[str, set[str]] = {}
-            for root_jti, status, eff_scopes, jti in cur.fetchall():
-                if status in {"quarantined", "revoked"}:
-                    revoked.add(root_jti)
-                elif status == "degraded":
-                    degraded[jti] = set(eff_scopes or [])
+            base_revoked: set[str] = set()
+            base_degraded: dict[str, set[str]] = {}
+            for root_jti, base_status, base_scopes, jti in cur.fetchall():
+                if base_status in {"quarantined", "revoked"}:
+                    base_revoked.add(root_jti)
+                elif base_status == "degraded":
+                    base_degraded[jti] = set(base_scopes or [])
 
             cur.execute(
                 """
-                SELECT target_id, rung, mode, incident_id, target_type
+                SELECT target_id, rung, mode, incident_id, target_type, shed_scopes,
+                       EXTRACT(EPOCH FROM expires_at) AS expires_epoch
                 FROM containment_actions
-                WHERE status IN ('active', 'human_approved') AND expires_at > now()
+                WHERE status IN ('active', 'human_approved')
+                  AND (expires_at IS NULL OR expires_at > clock_timestamp())
                 ORDER BY created_at, action_id
                 """
             )
-            diverts = {}
-            kills = set()
-            enforced = set()
-            for target_id, rung, mode, incident, typ in cur.fetchall():
-                if typ == "identity" and rung == "4_hard_kill":
-                    kills.add(target_id)
-                elif typ == "lineage" and rung in {
-                    "3_quarantine_lineage",
-                    "4_hard_kill",
-                }:
-                    revoked.add(target_id)
-                    if mode == "decoy_divert" and rung == "3_quarantine_lineage":
-                        diverts[target_id] = incident
-                    else:
-                        enforced.add(target_id)
-            for root in enforced:
-                diverts.pop(root, None)
+            lineage_actions: dict[str, list[ActiveAction]] = {}
+            identity_actions: dict[str, list[ActiveAction]] = {}
+            for (
+                target_id,
+                rung,
+                mode,
+                incident,
+                typ,
+                shed_scopes,
+                expires_epoch,
+            ) in cur.fetchall():
+                action = ActiveAction(
+                    target_type=typ,
+                    target_id=target_id,
+                    rung=rung,
+                    mode=mode,
+                    shed_scopes=tuple(shed_scopes or ()),
+                    incident_id=incident,
+                    expires_at=(
+                        float(expires_epoch)
+                        if expires_epoch is not None
+                        else float("inf")
+                    ),
+                )
+                if typ == "identity":
+                    identity_actions.setdefault(target_id, []).append(action)
+                elif typ == "lineage":
+                    lineage_actions.setdefault(target_id, []).append(action)
 
             cur.execute(
                 """
-                SELECT canary_hmac_hash, root_jti
+                SELECT canary_hmac_hash, root_jti,
+                       EXTRACT(EPOCH FROM expires_at) AS expires_epoch
                 FROM decoy_canaries
                 WHERE status IN ('active', 'replayed')
-                  AND expires_at > now()
+                  AND (expires_at IS NULL OR expires_at > clock_timestamp())
                 """
             )
-            canaries = {row[0]: row[1] for row in cur.fetchall()}
+            canaries = {
+                row[0]: (row[1], float(row[2]) if row[2] is not None else None)
+                for row in cur.fetchall()
+            }
 
     return PolicySnapshot(
         loaded=True,
@@ -184,11 +288,11 @@ def _refresh_snapshot_sync() -> PolicySnapshot:
         last_refresh_ts=time.monotonic(),
         baseline_targets=baselines,
         critical_identities=criticals,
-        revoked_root_jtis=revoked,
-        degraded_effective_scopes=degraded,
-        decoy_divert_root_jtis=diverts,
+        base_revoked_root_jtis=base_revoked,
+        base_degraded_scopes=base_degraded,
+        lineage_actions=lineage_actions,
+        identity_actions=identity_actions,
         active_canary_hashes=canaries,
-        killed_identities=kills,
         zones=zones,
         grants=grants,
     )
@@ -291,8 +395,11 @@ async def _check_pre_jwt_canary(request: web.Request) -> web.Response | None:
         candidate.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    source_root_jti = SNAPSHOT.active_canary_hashes.get(candidate_hmac)
-    if not source_root_jti:
+    entry = SNAPSHOT.active_canary_hashes.get(candidate_hmac)
+    if not entry:
+        return None
+    source_root_jti, expires_at = entry
+    if expires_at is not None and expires_at <= time.time():
         return None
 
     replayed_by = "unknown_worker"
@@ -369,7 +476,11 @@ async def readyz(_request: web.Request) -> web.Response:
         ok = await refresh_snapshot()
         if not ok:
             return web.json_response(
-                {"status": "unready", "reason": "cold_start_db_unreachable"},
+                {
+                    "status": "unready",
+                    "reason": "cold_start_db_unreachable",
+                    "db_healthy": False,
+                },
                 status=503,
             )
     return web.json_response(
@@ -377,7 +488,7 @@ async def readyz(_request: web.Request) -> web.Response:
             "status": "ready",
             "replica": REPLICA_ID,
             "db_healthy": SNAPSHOT.db_healthy,
-            "revoked_count": len(SNAPSHOT.revoked_root_jtis),
+            "revoked_count": SNAPSHOT.active_revoked_count(),
         }
     )
 
@@ -427,14 +538,13 @@ async def proxy_handler(request: web.Request) -> web.Response:
     novel_edge = target_resource not in snapshot.baseline_targets.get(
         identity_id, set()
     )
-    effective = token_scopes & snapshot.grants.get(identity_id, set())
-    effective &= snapshot.degraded_effective_scopes.get(jti, token_scopes)
-    status = "active"
-    if identity_id in snapshot.killed_identities:
-        status = "revoked"
-    elif root_jti in snapshot.revoked_root_jtis:
-        status = "quarantined"
-    incident = snapshot.decoy_divert_root_jtis.get(root_jti)
+    status, effective, incident = evaluate_snapshot(
+        snapshot,
+        identity_id=identity_id,
+        root_jti=root_jti,
+        jti=jti,
+        token_scopes=token_scopes,
+    )
     decision = authorize(
         status,
         required_scope,

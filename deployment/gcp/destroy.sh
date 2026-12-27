@@ -34,11 +34,24 @@ IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/vela-services:lat
 echo "[gcp-destroy] Running terraform destroy..."
 cd "${SCRIPT_DIR}"
 LAB_MEMBER="${GCP_LAB_MEMBER:-user:$(gcloud config get-value account)}"
-terraform destroy -input=false -auto-approve \
-    -var="lab_member=${LAB_MEMBER}" \
-    -var="project_id=${PROJECT_ID}" \
-    -var="region=${REGION}" \
-    -var="container_image=${IMAGE_URI}" \
-    -var="admin_principal=${ADMIN_PRINCIPAL}"
+# Satisfy ephemeral write-only secret_data_wo validation during destroy without real keys.
+# Retry once if Cloud Run Direct VPC Egress takes ~30-60s to release its serverless IPv4 address.
+for attempt in 1 2; do
+    if TF_VAR_lab_material='{"JWT_PRIVATE_PEM":"destroy","JWT_PUBLIC_PEM":"destroy","CAEP_PRIVATE_PEM":"destroy","DECOY_CANARY_KEY":"destroy","DECOY_MASTER_KEY":"destroy","bootstrap":"destroy"}' \
+        terraform destroy -input=false -auto-approve \
+            -var="lab_member=${LAB_MEMBER}" \
+            -var="project_id=${PROJECT_ID}" \
+            -var="region=${REGION}" \
+            -var="container_image=${IMAGE_URI}" \
+            -var="admin_principal=${ADMIN_PRINCIPAL}"; then
+        break
+    fi
+    if [[ "${attempt}" -eq 2 ]]; then
+        echo "[gcp-destroy] terraform destroy failed after 2 attempts." >&2
+        exit 1
+    fi
+    echo "[gcp-destroy] Waiting 45s for Cloud Run Direct VPC Egress subnet IP release before retrying destroy..." >&2
+    sleep 45
+done
 
 echo "[gcp-destroy] All Terraform-managed resources destroyed."
