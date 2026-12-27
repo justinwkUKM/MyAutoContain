@@ -2,7 +2,7 @@
 
 Advanced · Enterprise Deployment Track · Local HA Compose or GCP · [MyAutoContain learning project](../README.md)
 
-**Goal** — Rehearse the four operational drills that separate a demo from a production containment platform: zero-downtime onboarding, a live database-partition chaos drill proving the 4-Row Fail-Mode Matrix, a cryptographically signed time-bounded break-glass override with trace correlation, and an instant bad-policy rollback.
+**Goal** — Rehearse the four operational drills that separate a demo from a production containment platform: zero-downtime onboarding, a live database-partition chaos drill proving the 4-Row Fail-Mode Matrix, an offline ECDSA break-glass ticket signing and verification drill, and an instant bad-policy rollback.
 
 ---
 
@@ -11,7 +11,7 @@ Advanced · Enterprise Deployment Track · Local HA Compose or GCP · [MyAutoCon
 Building a containment engine that works on a sunny Tuesday is the easy half. Production security engineering is about what happens on a stormy Friday night when:
 1. A new service team asks to onboard without breaking checkout.
 2. The PostgreSQL database drops off the network for 45 seconds.
-3. An on-call commander needs a 15-minute emergency override—and auditors demand cryptographic proof of who signed it and when it expired.
+3. An on-call commander needs a 15-minute emergency override—and auditors demand cryptographic proof of who signed the ticket and when it expires *(rehearsed here as an offline ECDSA signing & verification drill; live runtime ticket ingestion and OTel export are proposed extensions)*.
 4. Someone pushes a bad containment policy and needs to roll back in seconds.
 
 Think of this lesson as the **fire drill** for Vela Fulfillment. Every drill below works on **Local HA Compose (Lesson 9A)** with zero cloud billing, and includes the matching **GCP production commands** (including a Solo-Account Fallback if your GCP account has no Organization node).
@@ -19,7 +19,7 @@ Think of this lesson as the **fire drill** for Vela Fulfillment. Every drill bel
 ```mermaid
 flowchart TD
     D1["1. Zero-Downtime Onboarding (1_observe -> Rung 2 -> Enforce)"] --> D2["2. Live DB-Partition Chaos Drill (4-Row Fail-Mode Matrix)"]
-    D2 --> D3["3. Signed Time-Bounded Break-Glass + OTel Trace Correlation"]
+    D2 --> D3["3. Offline ECDSA Break-Glass Ticket Signing & Verification Drill"]
     D3 --> D4["4. Bad-Policy & Revision Rollback Rehearsal"]
 ```
 
@@ -80,11 +80,13 @@ cat practice/lesson-09c/outage-results.json
 
 This pauses the local Compose database for 32 seconds. The script resumes it in a cleanup block. If interrupted, run `docker compose -f deployment/docker-compose.yml unpause postgres`. Each gateway is checked for cached revocation, baseline reads and novel edges. A valid exchange must return 503 during the partition.
 
-## Step 3 · Drill 3 — Signed, time-bounded break-glass override + OTel trace correlation
+## Step 3 · Drill 3 — Offline ECDSA break-glass ticket signing & verification drill
 
-Sometimes an incident commander genuinely needs to override an automated block or flip `CONTAIN_KILL_SWITCH=1`. An unsigned "just SSH in and disable it" procedure is an audit nightmare. Instead, require a **cryptographically signed, time-bounded break-glass ticket** (local OpenSSL P-256 or GCP Cloud KMS `EC_SIGN_P256_SHA256`) correlated with an **OpenTelemetry (`trace_id`)** header (`root_jti → containment_action → audit_seq`).
+Sometimes an incident commander genuinely needs to override an automated block or flip `CONTAIN_KILL_SWITCH=1`. An unsigned "just SSH in and disable it" procedure is an audit nightmare. In this **offline cryptographic drill**, you practice creating, signing, and verifying a time-bounded ECDSA P-256 break-glass ticket (local OpenSSL or GCP Cloud KMS `EC_SIGN_P256_SHA256`) that carries a `trace_id` field for audit records.
 
-**Run (Local OpenSSL ECDSA break-glass ticket + trace correlation):**
+> **Scope note:** This step is an **offline signing and verification exercise only**. The lab runtime does **not** yet ingest break-glass tickets, enforce ticket expiry automatically, or export OpenTelemetry traces. For live changes in the Lesson 9A mesh, use the authenticated rollback endpoint and inspect the audit log.
+
+**Run (Offline OpenSSL ECDSA break-glass ticket signing & verification):**
 
 ```bash
 mkdir -p practice/lesson-09c
@@ -93,19 +95,19 @@ mkdir -p practice/lesson-09c
 openssl ecparam -name prime256v1 -genkey -noout -out practice/lesson-09c/commander.key
 openssl ec -in practice/lesson-09c/commander.key -pubout -out practice/lesson-09c/commander.pub
 
-# 2. Create a time-bounded break-glass payload with an OTel trace_id
+# 2. Create a time-bounded break-glass ticket payload (including an example trace_id field)
 cat <<'JSON' > practice/lesson-09c/break-glass.json
 {"commander":"oncall-lead","reason":"emergency-billing-window","ttl_seconds":300,"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736"}
 JSON
 
-# 3. Sign and verify the payload
+# 3. Sign and verify the payload offline
 openssl dgst -sha256 -sign practice/lesson-09c/commander.key \
   -out practice/lesson-09c/break-glass.sig practice/lesson-09c/break-glass.json
 openssl dgst -sha256 -verify practice/lesson-09c/commander.pub \
   -signature practice/lesson-09c/break-glass.sig practice/lesson-09c/break-glass.json
 ```
 
-**Check** for `Verified OK`. This offline exercise verifies the ticket signature only. The lab does not ingest these tickets, enforce ticket expiry or export OpenTelemetry traces. For live changes use authenticated rollback and inspect the audit log.
+**Check:** Expect `Verified OK`. As noted above, this offline exercise verifies the ticket signature only—the lab does not ingest these tickets, enforce ticket expiry, or export OpenTelemetry traces. For live overrides, use authenticated rollback and inspect the audit log.
 
 ## Step 4 · Drill 4 — Bad-policy & Cloud Run revision rollback rehearsal
 

@@ -129,11 +129,13 @@ TARGET RESOURCE                        BASELINE OBSERVED  NOVEL_IDS FAN_IN_ALERT
 
 ---
 
-## Step 3 · Emit a `target_resource` containment action (instead of chasing 50 disposable IDs)
+## Step 3 · Offline exercise & proposed live-mesh extension: `target_resource` containment
 
-When 50 ephemeral workers swarm one secret, quarantining 50 individual `root_jti`s one by one is a losing game—the attacker just spawns Worker #51. Instead, emit a single **`target_type = 'target_resource'`** containment action (`2_shed_scope` / resource throttle + step-up verification) protecting `/vault/secrets/customer-export`, while leaving `svc-billing`'s `/vault/rotate` untouched.
+> **Scope note (Offline Exercise & Proposed Extension):** The live Lesson 9A `control-plane` API and `pep-gateway` currently enforce **lineage and identity** actions (`1_observe`, `2_shed_scope`, `3_quarantine_lineage`, `4_hard_kill`) and **do not yet enforce `target_type = 'target_resource'` actions at runtime**. Treat this step as an offline schema/design exercise and a proposed live-mesh extension.
 
-**Run (PostgreSQL schema check):**
+When 50 ephemeral workers swarm one secret, quarantining 50 individual `root_jti`s one by one is a losing game—the attacker just spawns Worker #51. Instead, model a single **`target_type = 'target_resource'`** containment action (`2_shed_scope` / resource throttle + step-up verification) protecting `/vault/secrets/customer-export`, while leaving `svc-billing`'s `/vault/rotate/billing-signing-key` untouched.
+
+**Run (PostgreSQL schema check — offline exercise):**
 
 ```sql
 -- Example containment_actions row emitted by your target-centric detector
@@ -164,31 +166,79 @@ INSERT INTO containment_actions (
 
 ## Step 4 · Mini-project: generate your target-drip detection report
 
-Save your verified fan-in detection summary to `practice/lesson-10/target-drip-report.json`:
+Compute `practice/lesson-10/target-drip-report.json` **directly from the measured `generated/access_events.jsonl` results** (no hardcoded numbers):
 
 ```bash
 mkdir -p practice/lesson-10
-cat <<'JSON' > practice/lesson-10/target-drip-report.json
-{
-  "lesson": "10",
-  "target_resource": "/vault/secrets/customer-export",
-  "baseline_distinct_identities": 0,
-  "observed_distinct_identities": 50,
-  "caught_allowed_scope_probes": true,
-  "emitted_action": {
-    "target_type": "target_resource",
-    "target_id": "/vault/secrets/customer-export",
-    "rung": "2_shed_scope",
-    "budget_lane": "zone:vault"
-  },
-  "billing_vault_rotation_false_positives": 0
+python3 - <<'PY'
+import json
+from collections import defaultdict
+from pathlib import Path
+
+baseline_ids = defaultdict(set)
+observed_ids = defaultdict(set)
+novel_ids = defaultdict(set)
+allowed_scope_ids = defaultdict(set)
+
+with open("generated/access_events.jsonl", encoding="utf-8") as f:
+    for line in f:
+        ev = json.loads(line)
+        sc = ev.get("scenario")
+        res = ev["target_resource"]
+        if sc == "normal_ops":
+            baseline_ids[res].add(ev["identity_id"])
+            observed_ids[res].add(ev["identity_id"])
+        elif sc == "multi_worker_slow_drip":
+            observed_ids[res].add(ev["identity_id"])
+            if ev.get("novel_edge"):
+                novel_ids[res].add(ev["identity_id"])
+            else:
+                allowed_scope_ids[res].add(ev["identity_id"])
+
+target = "/vault/secrets/customer-export"
+baseline_count = len(baseline_ids[target])
+observed_count = len(observed_ids[target])
+novel_count = len(novel_ids[target])
+allowed_scope_count = len(allowed_scope_ids[target])
+fan_in_alert = observed_count >= max(3, baseline_count * 3)
+
+rotation_fps = sum(
+    1
+    for res in baseline_ids
+    if res.startswith("/vault/rotate")
+    and len(observed_ids[res]) >= max(3, len(baseline_ids[res]) * 3)
+)
+
+report = {
+    "lesson": "10",
+    "target_resource": target,
+    "baseline_distinct_identities": baseline_count,
+    "observed_distinct_identities": observed_count,
+    "novel_edge_distinct_identities": novel_count,
+    "allowed_scope_distinct_identities": allowed_scope_count,
+    "fan_in_alert": fan_in_alert,
+    "caught_allowed_scope_probes": fan_in_alert and allowed_scope_count > 0,
+    "emitted_action": {
+        "enforcement_status": "offline_proposed_extension",
+        "target_type": "target_resource",
+        "target_id": target,
+        "rung": "2_shed_scope",
+        "budget_lane": "zone:vault",
+    }
+    if fan_in_alert
+    else None,
+    "billing_vault_rotation_false_positives": rotation_fps,
 }
-JSON
+
+out = Path("practice/lesson-10/target-drip-report.json")
+out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+print(out.read_text(encoding="utf-8"))
+PY
 ```
 
 **Pass criterion:**
 - Detects the 50-worker `multi_worker_slow_drip` fan-in (including probes using an existing allowed scope) via `(target_resource, COUNT(DISTINCT identity_id))` vs. fan-in baseline.
-- Emits a `target_type='target_resource'` throttle/step-up action.
+- Emits a proposed `target_type='target_resource'` throttle/step-up action record in the offline report.
 - Produces **`0` false positives** on scheduled `svc-billing → vault` rotation.
 
 ---

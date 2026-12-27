@@ -4,8 +4,8 @@
 [![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](https://www.python.org/)
 [![PostgreSQL 17](https://img.shields.io/badge/PostgreSQL-17-4169E1.svg)](https://www.postgresql.org/)
 
-**Learn how to stop fast-moving internal attacks in seconds — without breaking your own systems.**  
-*A hands-on sequel to MyAutoWAF, built to run on your laptop with synthetic data and zero cloud billing.*
+**Learn how to contain fast-moving internal attacks across measured synthetic scenarios — without breaking your own systems.**  
+*A hands-on sequel to [MyAutoWAF](https://github.com/justinwkUKM/MyAutoWAF), built to run on your laptop with deterministic synthetic data, simulated timing, and zero cloud billing. In the tested `seed=42` benchmark, both full configs allow 1 authorized synthetic read before fan-in detection and 0 subsequent reads, with zero false alarms on the synthetic baseline.*
 
 ---
 
@@ -129,7 +129,7 @@ Save your mini-project outputs in `practice/lesson-0N/` (gitignored alongside `g
 | --- | --- | --- |
 | [1. Mint & trace a credential lineage](lessons/01-credential-lineage.md) | Easy | Issue ES256 badges, run token exchanges, and trace 3-hop chains in SQL. |
 | [2. Map normal trust edges & deploy context](lessons/02-trust-edges-and-deploy-context.md) | Easy | Build normal service-to-service maps and filter noisy deploy retries. |
-| [3. Detect lateral pivots & rogue agent loops](lessons/03-detect-lateral-pivots.md) | Moderate | Catch burst pivots and runaway authorized agents with zero false alarms. |
+| [3. Detect lateral pivots & rogue agent loops](lessons/03-detect-lateral-pivots.md) | Moderate | Catch burst pivots and runaway authorized agents with zero false alarms on the synthetic baseline. |
 | [4. Degrade-before-kill ladder & blast replay](lessons/04-degrade-before-kill-ladder.md) | Moderate | Step down privileges safely and protect `svc-billing` from automated kills. |
 | [5. Revoke mid-flight with CAEP & issuer guard](lessons/05-mid-flight-caep-revocation.md) | Moderate | Push revocations to gateways and block sibling token minting mid-flight. |
 | [6. Partition blast budgets & circuit breakers](lessons/06-blast-budgets-and-breakers.md) | Advanced | Cap automated containment per zone and halt runaway error spikes. |
@@ -142,16 +142,44 @@ Save your mini-project outputs in `practice/lesson-0N/` (gitignored alongside `g
 | --- | --- | --- |
 | [9A. Local enterprise-pattern mesh](lessons/09a-local-enterprise-mesh.md) | Local Docker Compose | Two `pep-gateway` replicas, `control-plane`, `token-issuer`, and 3 backends over mTLS with PostgreSQL `LISTEN/NOTIFY`. |
 | [9B. Independent cloud containment (GCP)](lessons/09b-gcp-independent-containment.md) | Google Cloud (billable) | Private Cloud Run services, Direct VPC Egress, Cloud SQL Postgres 17 with IAM DB Auth, and Secret Manager. |
-| [9C. Hardening, chaos & break-glass drills](lessons/09c-enterprise-hardening-and-chaos.md) | Local HA or GCP | Zero-downtime onboarding, live DB outage chaos, signed break-glass overrides, and revision rollback. |
+| [9C. Hardening, chaos & break-glass drills](lessons/09c-enterprise-hardening-and-chaos.md) | Local HA or GCP | Zero-downtime onboarding, live DB outage chaos, offline ECDSA break-glass signing drill, and revision rollback. |
 
 ### Optional advanced local track (`10 → 11 → 12 → 13` · No cloud required)
 
 | Lesson | Level | What you'll build |
 | --- | --- | --- |
-| [10. Multi-worker fan-in detection](lessons/10-multi-worker-fan-in.md) | Advanced | Catch 50 slow-drip workers targeting the same secret without false alarms. |
+| [10. Multi-worker fan-in detection](lessons/10-multi-worker-fan-in.md) | Advanced | Catch 50 slow-drip workers targeting the same secret with zero false alarms on scheduled billing rotation. |
 | [11. Decoy saturation & emergency-lane defense](lessons/11-decoy-saturation-defense.md) | Advanced | Survive budget-exhaustion decoy floods and protect the emergency lane. |
 | [12. Polymorphic decoys & agentic tarpits](lessons/12-polymorphic-decoys-and-tarpits.md) | Advanced | Divert attackers into a local `decoy-vault`, serve canary secrets, and link colluding workers. |
 | [13. 5-config adaptive benchmark & capstone](lessons/13-adaptive-benchmark-capstone.md) | Advanced | Benchmark 5 defense configs across 5 attacker tactics and build an auditable case dossier. |
+
+---
+
+## Capability matrix · Implemented live vs. Simulated / offline vs. Proposed extension
+
+| Capability | Status | Where it lives |
+| --- | --- | --- |
+| ES256 smart badges, RFC 8693-style lineage exchange, mTLS mesh (`pep-1`, `pep-2`, `control-plane`, `token-issuer`) | **Implemented live** | [Lesson 9A](lessons/09a-local-enterprise-mesh.md), [`deployment/docker-compose.yml`](deployment/docker-compose.yml) |
+| Lineage/identity containment (`1_observe`, `2_shed_scope`, `3_quarantine_lineage`, `4_hard_kill`), critical-tier kill exemption, atomic approvals, rollback, restart expiry | **Implemented live** | [`deployment/services/policy.py`](deployment/services/policy.py), [`tests/mesh_smoke.py`](tests/mesh_smoke.py) |
+| PostgreSQL 17 `LISTEN/NOTIFY` CAEP-style revocation push, SHA-256 hash-chained audit log, live `>30s` DB-partition chaos drill | **Implemented live** | [`deployment/init.sql`](deployment/init.sql), [`tests/mesh_chaos.py`](tests/mesh_chaos.py) |
+| Standalone local `decoy-vault` HTTP server with polymorphic canary tokens | **Implemented live** | [Lesson 12](lessons/12-polymorphic-decoys-and-tarpits.md), [`scripts/decoy_vault.py`](scripts/decoy_vault.py) |
+| Optional GCP Cloud Run + Cloud SQL Postgres 17 + Terraform sandbox | **Implemented live (billable)** | [Lesson 9B](lessons/09b-gcp-independent-containment.md), [`deployment/gcp/README.md`](deployment/gcp/README.md) |
+| 7-scenario synthetic telemetry (`seed=42`) and 5-config adaptive benchmark (simulated tarpit timing; 1 authorized synthetic read before fan-in detection, 0 subsequent reads) | **Simulated / offline** | [`scripts/generate_telemetry.py`](scripts/generate_telemetry.py), [`scripts/adaptive_harness.py`](scripts/adaptive_harness.py), [Lesson 13](lessons/13-adaptive-benchmark-capstone.md) |
+| Target-centric 50-worker fan-in detector and decoy-saturation budget hardening scripts | **Simulated / offline** | [Lesson 10](lessons/10-multi-worker-fan-in.md), [Lesson 11](lessons/11-decoy-saturation-defense.md) |
+| OpenSSL ECDSA P-256 break-glass ticket signing & verification drill | **Simulated / offline** | [Lesson 9C Step 3](lessons/09c-enterprise-hardening-and-chaos.md) |
+| Live `pep-gateway` runtime enforcement of `target_type='target_resource'` containment actions | **Proposed extension** | [Lesson 10 Step 3](lessons/10-multi-worker-fan-in.md) |
+| Live runtime break-glass ticket ingestion, automatic expiry enforcement, and OpenTelemetry (`trace_id`) trace export | **Proposed extension** | [Lesson 9C Step 3](lessons/09c-enterprise-hardening-and-chaos.md) |
+
+---
+
+## Project Lighthouse — Open Security Engineering Labs
+
+`MyAutoContain` is part of **Project Lighthouse**, a pair of open, laptop-first defensive security engineering labs:
+
+- **[MyAutoWAF](https://github.com/justinwkUKM/MyAutoWAF)** — External-perimeter entry point: build, test, and tune automated web application firewall rules and adaptive perimeter defenses.
+- **MyAutoContain** *(this repository)* — Internal-containment companion: stop lateral movement after a perimeter bypass using short-lived workload identity, lineage revocation, blast budgets, and polymorphic decoys.
+
+Community & governance: see [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution and testing guidelines, and [`SECURITY.md`](SECURITY.md) for defensive-only scope and private vulnerability reporting.
 
 ---
 

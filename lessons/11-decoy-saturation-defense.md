@@ -122,17 +122,21 @@ Add two more layers of defense:
 1. **Per-zone rate-limited `emergency` lane:** Allow high-confidence vault pivots to spill over into the `emergency` lane, **but** cap how many emergency actions any single `source_zone` can consume per window (so `zone:staging` spam cannot starve `zone:vault`)—and cap `emergency` actions at **`2_shed_scope` / `target_resource` throttle** (never blind `4_hard_kill`, so an attacker cannot weaponize the emergency lane into a self-DoS!).
 2. **Active CAEP eviction:** The instant a decoy `root_jti` is quarantined, broadcast CAEP eviction so its remaining in-flight probes die immediately instead of generating new detector alerts.
 
-**Run (verify hardened defense on `decoy_flood_budget_exhaust`):**
+**Run (verify hardened defense on `decoy_flood_budget_exhaust` AND benign `normal_ops`):**
 
 ```bash
 python3 - <<'PY'
 import json
 
-events = [
-    json.loads(line)
-    for line in open("generated/access_events.jsonl")
-    if json.loads(line).get("scenario") == "decoy_flood_budget_exhaust"
-]
+attack_events = []
+benign_events = []
+with open("generated/access_events.jsonl", encoding="utf-8") as f:
+    for line in f:
+        ev = json.loads(line)
+        if ev.get("scenario") == "decoy_flood_budget_exhaust":
+            attack_events.append(ev)
+        elif ev.get("scenario") == "normal_ops":
+            benign_events.append(ev)
 
 seen_lane_root = set()
 lane_counts = {"zone:staging": 0, "zone:orders": 0, "zone:vault": 0}
@@ -141,21 +145,21 @@ evicted_roots = set()
 caught_vault_pivots = 0
 missed_vault_pivots = 0
 
-for ev in events:
+for ev in attack_events:
     root = ev["root_jti"]
     if root in evicted_roots:
         continue  # Active CAEP eviction stops follow-on probes!
     if not ev.get("novel_edge"):
         continue
 
-    src_zone = ev.get("source_zone", "staging")
+    src_zone = ev.get("source_zone", "zone:staging")
     lane = "zone:vault" if ev.get("target_service") == "vault" else src_zone
     dedup_key = (lane, root)
     if dedup_key in seen_lane_root:
         continue
 
     if lane_counts.get(lane, 0) < 3:
-        lane_counts[lane] += 1
+        lane_counts[lane] = lane_counts.get(lane, 0) + 1
         seen_lane_root.add(dedup_key)
         evicted_roots.add(root)
         if ev.get("target_service") == "vault":
@@ -169,42 +173,141 @@ for ev in events:
     elif ev.get("target_service") == "vault":
         missed_vault_pivots += 1
 
+# Measure actual benign disruption against normal_ops
+benign_disrupted = sum(
+    1 for ev in benign_events
+    if ev["root_jti"] in evicted_roots or ev.get("novel_edge")
+)
+benign_disruption_rate = round(
+    benign_disrupted / len(benign_events), 4
+) if benign_events else 0.0
+
 print("Hardened lane counts:", lane_counts)
 print("Emergency lane usage per source zone:", emergency_per_zone)
 print("Vault pivots caught:", caught_vault_pivots, "| missed:", missed_vault_pivots)
+print(
+    f"Benign normal_ops evaluated: {len(benign_events)} | "
+    f"disrupted: {benign_disrupted} | rate: {benign_disruption_rate}"
+)
 PY
 ```
 
-**Check:** Expect `missed: 0` — the 90-second-delayed clean `vault` pivot is caught cleanly even after the decoy flood and vault-decoy attempts, with `emergency` lane intact and zero blind hard-kills!
+**Check:** Expect `missed: 0` and `benign_disruption_rate: 0.0` — the 90-second-delayed clean `vault` pivot is caught cleanly even after the decoy flood and vault-decoy attempts, with the `emergency` lane intact and zero benign `normal_ops` requests disrupted!
 
 ---
 
-## Step 4 · Mini-project: write your decoy-defense report
+## Step 4 · Mini-project: generate your measured decoy-defense report
 
-Save your before-and-after findings in `practice/lesson-11/decoy-defense-report.json`:
+Run the combined before-and-after verification script to compute `practice/lesson-11/decoy-defense-report.json` **directly from measured outcomes** across `decoy_flood_budget_exhaust` and `normal_ops` (zero pre-baked JSON claims):
 
 ```bash
 mkdir -p practice/lesson-11
-cat <<'JSON' > practice/lesson-11/decoy-defense-report.json
-{
-  "lesson": "11",
-  "baseline_vulnerability_reproduced": true,
-  "hardening_controls": [
-    "select_for_update_row_lock",
-    "lane_id_root_jti_deduplication",
-    "per_zone_rate_limited_emergency_lane_rung2_cap",
-    "active_caep_eviction"
-  ],
-  "delayed_clean_vault_pivot_caught": true,
-  "emergency_lane_intact": true,
-  "benign_disruption_rate": 0.0
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+attack_events = []
+benign_events = []
+with open("generated/access_events.jsonl", encoding="utf-8") as f:
+    for line in f:
+        ev = json.loads(line)
+        if ev.get("scenario") == "decoy_flood_budget_exhaust":
+            attack_events.append(ev)
+        elif ev.get("scenario") == "normal_ops":
+            benign_events.append(ev)
+
+# 1. Naive baseline (Lesson 6, no dedup, max_actions=3 per lane)
+naive_counts = {"zone:staging": 0, "zone:orders": 0, "zone:vault": 0}
+naive_missed_vault = 0
+for ev in attack_events:
+    if not ev.get("novel_edge"):
+        continue
+    lane = "zone:vault" if ev.get("target_service") == "vault" else ev["source_zone"]
+    if naive_counts.get(lane, 0) < 3:
+        naive_counts[lane] = naive_counts.get(lane, 0) + 1
+    elif ev.get("target_service") == "vault":
+        naive_missed_vault += 1
+
+# 2. Hardened engine (dedup + per-zone rate-limited emergency lane + active CAEP eviction)
+seen_lane_root = set()
+lane_counts = {"zone:staging": 0, "zone:orders": 0, "zone:vault": 0}
+emergency_per_zone = {}
+evicted_roots = set()
+caught_vault_pivots = 0
+missed_vault_pivots = 0
+delayed_clean_pivot_caught = False
+
+for ev in attack_events:
+    root = ev["root_jti"]
+    if root in evicted_roots:
+        continue
+    if not ev.get("novel_edge"):
+        continue
+
+    src_zone = ev.get("source_zone", "zone:staging")
+    lane = "zone:vault" if ev.get("target_service") == "vault" else src_zone
+    dedup_key = (lane, root)
+    if dedup_key in seen_lane_root:
+        continue
+
+    contained = False
+    if lane_counts.get(lane, 0) < 3:
+        lane_counts[lane] = lane_counts.get(lane, 0) + 1
+        seen_lane_root.add(dedup_key)
+        evicted_roots.add(root)
+        contained = True
+    elif ev.get("target_service") == "vault" and emergency_per_zone.get(src_zone, 0) < 2:
+        emergency_per_zone[src_zone] = emergency_per_zone.get(src_zone, 0) + 1
+        seen_lane_root.add(("emergency", root))
+        evicted_roots.add(root)
+        contained = True
+
+    if ev.get("target_service") == "vault":
+        if contained:
+            caught_vault_pivots += 1
+            if not ev.get("is_decoy_flood"):
+                delayed_clean_pivot_caught = True
+        else:
+            missed_vault_pivots += 1
+
+benign_disrupted = sum(
+    1 for ev in benign_events
+    if ev["root_jti"] in evicted_roots or ev.get("novel_edge")
+)
+benign_disruption_rate = round(
+    benign_disrupted / len(benign_events), 4
+) if benign_events else 0.0
+
+report = {
+    "lesson": "11",
+    "baseline_naive_missed_vault_pivots": naive_missed_vault,
+    "baseline_vulnerability_reproduced": naive_missed_vault > 0,
+    "hardening_controls": [
+        "select_for_update_row_lock",
+        "lane_id_root_jti_deduplication",
+        "per_zone_rate_limited_emergency_lane_rung2_cap",
+        "active_caep_eviction",
+    ],
+    "hardened_lane_counts": lane_counts,
+    "emergency_lane_usage_per_zone": emergency_per_zone,
+    "hardened_vault_pivots_caught": caught_vault_pivots,
+    "hardened_vault_pivots_missed": missed_vault_pivots,
+    "delayed_clean_vault_pivot_caught": delayed_clean_pivot_caught,
+    "emergency_lane_intact": all(v < 2 for v in emergency_per_zone.values()),
+    "normal_ops_evaluated": len(benign_events),
+    "normal_ops_disrupted": benign_disrupted,
+    "benign_disruption_rate": benign_disruption_rate,
 }
-JSON
+
+out = Path("practice/lesson-11/decoy-defense-report.json")
+out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+print(out.read_text(encoding="utf-8"))
+PY
 ```
 
 **Pass criterion:**
-- Reproduces budget exhaustion against Lesson 6's baseline budgets first.
-- Survives `decoy_flood_budget_exhaust` + vault-decoy attempts with the `emergency` lane intact (`benign_disruption_rate < 1%`) and catches the 90s-delayed clean `vault` pivot.
+- Reproduces budget exhaustion against Lesson 6's baseline budgets first (`baseline_naive_missed_vault_pivots > 0`).
+- Survives `decoy_flood_budget_exhaust` + vault-decoy attempts with the `emergency` lane intact, catches the 90s-delayed clean `vault` pivot (`missed == 0`), and measures `benign_disruption_rate < 0.01` against `normal_ops`.
 
 ---
 
