@@ -30,15 +30,33 @@ fi
 
 mkdir -p "${CERT_DIR}"
 
-# 1. Local Root CA
+# 1. Local Root CA (X.509 v3 extensions required by Python 3.13+ VERIFY_X509_STRICT)
 if [[ ! -f "${CERT_DIR}/ca.crt" || ! -f "${CERT_DIR}/ca.key" ]]; then
     echo "[certs] Generating local Vela Fulfillment Root CA..."
+    local_ca_cfg="${CERT_DIR}/ca.cnf"
+    cat > "${local_ca_cfg}" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = v3_ca
+prompt = no
+
+[dn]
+CN = Vela Fulfillment Local Root CA
+O = Vela Fulfillment
+
+[v3_ca]
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always,issuer
+basicConstraints = critical, CA:TRUE
+keyUsage = critical, keyCertSign, cRLSign
+EOF
     openssl ecparam -name prime256v1 -genkey -noout -out "${CERT_DIR}/ca.key"
     openssl req -x509 -new -nodes \
         -key "${CERT_DIR}/ca.key" \
         -sha256 -days 365 \
-        -subj "/CN=Vela Fulfillment Local Root CA/O=Vela Fulfillment" \
+        -config "${local_ca_cfg}" \
         -out "${CERT_DIR}/ca.crt"
+    rm -f "${local_ca_cfg}"
 fi
 
 # 2. ES256 keypair for JWT-SVIDs
