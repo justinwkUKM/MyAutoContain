@@ -1,6 +1,6 @@
 # Contributing to MyAutoContain
 
-Thank you for helping improve **MyAutoContain**! This repository is an open, defensive-only security engineering lab under Project Lighthouse.
+Thank you for helping improve **MyAutoContain**! This open-source lab focuses on defensive security engineering.
 
 ## Ways to contribute
 

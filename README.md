@@ -172,14 +172,11 @@ Save your mini-project outputs in `practice/lesson-0N/` (gitignored alongside `g
 
 ---
 
-## Project Lighthouse — Open Security Engineering Labs
+## Related lab and community
 
-`MyAutoContain` is part of **Project Lighthouse**, a pair of open, laptop-first defensive security engineering labs:
+To explore perimeter defense, try [MyAutoWAF](https://github.com/justinwkUKM/MyAutoWAF). It covers how to build, test, and tune web application firewall rules.
 
-- **[MyAutoWAF](https://github.com/justinwkUKM/MyAutoWAF)** — External-perimeter entry point: build, test, and tune automated web application firewall rules and adaptive perimeter defenses.
-- **MyAutoContain** *(this repository)* — Internal-containment companion: stop lateral movement after a perimeter bypass using short-lived workload identity, lineage revocation, blast budgets, and polymorphic decoys.
-
-Community & governance: see [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution and testing guidelines, and [`SECURITY.md`](SECURITY.md) for defensive-only scope and private vulnerability reporting.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution and testing guidelines and [`SECURITY.md`](SECURITY.md) for defensive scope and private vulnerability reporting.
 
 ---
 
