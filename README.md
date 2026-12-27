@@ -56,6 +56,8 @@ What should your automated defense do?
 
 </details>
 
+![Loud Retry Storm vs. Quiet Pivot: svc-billing sends 180 requests and 96 errors to normal rooms (do not auto-kill), while staging-worker chains root, child, and leaf badges to reach a new VAULT target (quarantine root badge).](assets/hero-retry-vs-pivot.jpg)
+
 **Next challenge:** What if **50 different workers** each send just **1 probe** to `/vault/secrets/customer-export` over 40 minutes, so no single badge looks noisy? You will solve that exact attack in [Lesson 10](lessons/10-multi-worker-fan-in.md).
 
 ---
@@ -86,6 +88,8 @@ Think of Vela Fulfillment as a 24/7 physical medical warehouse:
 - **Tamper-Sealed Logbook** (L7): Every security action is SHA-256 hash-chained in PostgreSQL, and human approvals lock to exact badge state.
 - **Outage Rules** (L8): If the central database goes down, each corridor follows an explicit fail-mode rule without un-revoking quarantined badges.
 - **Advanced Defense** (L10–L13): Catch 50 slow-drip couriers (L10), survive decoy floods (L11), trap attackers in a decoy staging room with fake med-crates (L12), and benchmark 5 defense strategies (L13).
+
+![Bounded Containment and Polymorphic Decoy: normal svc-billing traffic flows safely while a compromised worker is diverted through a decoy airlock away from the real VAULT into a decoy room with a canary crate that wastes attacker time and leaks zero real data.](assets/hero-airlock-decoy.jpg)
 
 ---
 
