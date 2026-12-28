@@ -190,7 +190,7 @@ def evaluate_snapshot(
 
 def _refresh_snapshot_sync() -> PolicySnapshot:
     """Load identities, active revocations/degradations, and decoy canaries from PG."""
-    with connect(DATABASE_URL, connect_timeout=2) as conn:
+    with connect(DATABASE_URL, connect_timeout=5 if CLOUD else 2) as conn:
         with conn.cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             cur.execute(

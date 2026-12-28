@@ -58,6 +58,22 @@ resource "google_compute_subnetwork" "vela_subnet" {
   private_ip_google_access = true
 }
 
+# Cloud NAT allows pep-gateway (egress = ALL_TRAFFIC for internal-only Cloud Run
+# backends) to reach the Cloud SQL Auth Proxy endpoint without a Private IP PSA setup.
+resource "google_compute_router" "vela_router" {
+  name    = "vela-containment-router"
+  region  = var.region
+  network = google_compute_network.vela_vpc.id
+}
+
+resource "google_compute_router_nat" "vela_nat" {
+  name                               = "vela-containment-nat"
+  router                             = google_compute_router.vela_router.name
+  region                             = var.region
+  nat_ip_allocate_option             = "AUTO_ONLY"
+  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
+}
+
 # -----------------------------------------------------------------------------
 # 2. Least-Privilege Workload Service Accounts
 # -----------------------------------------------------------------------------

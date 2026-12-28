@@ -79,9 +79,29 @@ def main():
         + cli("gcloud", "auth", "print-identity-token")
     }
 
-    # 2. Readiness, DB health, and JWKS
+    # 2. Readiness, DB health, and JWKS (retry briefly on Cloud Run cold start)
     _, cp_ready = call(urls["control_plane_url"] + "/readyz", headers)
-    _, pep_ready = call(urls["pep_gateway_url"] + "/readyz", headers)
+    for attempt in range(5):
+        st, pep_ready = call(
+            urls["pep_gateway_url"] + "/readyz", headers, expected=(200, 503)
+        )
+        if st == 200 and pep_ready.get("db_healthy") is True:
+            break
+        if attempt == 4:
+            logs = cli(
+                "gcloud",
+                "logging",
+                "read",
+                'resource.type="cloud_run_revision" AND resource.labels.service_name="vela-pep-gateway"',
+                "--project",
+                project,
+                "--limit=15",
+                "--format=value(textPayload)",
+            )
+            raise RuntimeError(
+                f"pep-gateway /readyz stayed {st} ({pep_ready}); logs:\n{logs}"
+            )
+        time.sleep(3)
     _, iss_ready = call(urls["issuer_url"] + "/readyz", headers)
     _, jwks = call(urls["issuer_url"] + "/.well-known/jwks.json", headers)
     assert (

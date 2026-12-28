@@ -52,11 +52,21 @@ IMAGE_URI="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/vela-services:lab
 
 if ! gcloud artifacts repositories describe "${REPO_NAME}" --location="${REGION}" --project="${PROJECT_ID}" --quiet >/dev/null 2>&1; then
     echo "[gcp-deploy] Creating Artifact Registry repository ${REPO_NAME}..."
-    gcloud artifacts repositories create "${REPO_NAME}" \
-        --repository-format=docker \
-        --location="${REGION}" \
-        --project="${PROJECT_ID}" \
-        --quiet
+    for attempt in 1 2 3; do
+        if gcloud artifacts repositories create "${REPO_NAME}" \
+            --repository-format=docker \
+            --location="${REGION}" \
+            --project="${PROJECT_ID}" \
+            --quiet; then
+            break
+        fi
+        if [[ "${attempt}" -eq 3 ]]; then
+            echo "[gcp-deploy] Artifact Registry creation failed after 3 attempts." >&2
+            exit 1
+        fi
+        echo "[gcp-deploy] Artifact Registry API still propagating; retrying in 15s (attempt ${attempt}/3)..." >&2
+        sleep 15
+    done
 fi
 
 echo "[gcp-deploy] Building & pushing container image via Cloud Build..."

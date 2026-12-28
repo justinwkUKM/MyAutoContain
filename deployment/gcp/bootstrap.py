@@ -69,7 +69,17 @@ def bootstrap():
     roles = output("db_roles")
     password = json.loads(os.environ.pop("TF_VAR_lab_material"))["bootstrap"]
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="mac-") as tmp:
-        proxy = subprocess.Popen(["cloud-sql-proxy", "--unix-socket", tmp, instance])
+        proxy = subprocess.Popen(
+            [
+                "cloud-sql-proxy",
+                "--gcloud-auth",
+                "--quota-project",
+                instance.split(":")[0],
+                "--unix-socket",
+                tmp,
+                instance,
+            ]
+        )
         try:
             for _ in range(60):
                 if proxy.poll() is not None:
